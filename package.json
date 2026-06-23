@@ -1,0 +1,22 @@
+{
+  "name": "simplicity-test",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright end-to-end tests for the Simplicity Flask application.",
+  "scripts": {
+    "test:e2e": "playwright test --grep-invert \"@auth\"",
+    "test:e2e:ui": "playwright test --ui --grep-invert \"@auth\"",
+    "test:e2e:headed": "playwright test --headed --grep-invert \"@auth\"",
+    "test:e2e:headless": "playwright test --headless --grep-invert \"@auth\"",
+    "test:auth": "playwright test tests/auth --project=chromium --workers=1",
+    "test:auth:main": "playwright test tests/auth/main.auth.spec.ts --project=chromium",
+    "test:auth:pms": "playwright test tests/auth/pms.auth.spec.ts --project=chromium --workers=1",
+    "test:pms": "playwright test tests/addons/pms --project=chromium --workers=1",
+    "test:pms:form40": "playwright test tests/addons/pms/form40-create-proposal.spec.ts tests/addons/pms/form40-workflow.spec.ts --project=chromium --workers=1",
+    "test:pms:form41": "playwright test tests/addons/pms/form41-workflow.spec.ts tests/addons/pms/form41-implementation-workflow.spec.ts --project=chromium --workers=1",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.60.0"
+  }
+}
