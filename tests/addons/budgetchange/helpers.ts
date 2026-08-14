@@ -1,10 +1,15 @@
 import { expect, Locator, Page, Response } from '@playwright/test';
+import {
+  assertGlobalAppNotificationVisible,
+  openGlobalAppNotification
+} from '../../shared/app-notifications';
 import { loginAs } from '../../shared/auth';
 import { getBudgetChangeCredential } from '../../shared/credentials';
 
 export type BudgetChangeCredentialKey =
   | 'applicant_dept_mgr_bjp'
   | 'applicant_dept_mgr_bjs'
+  | 'drafter_bjs'
   | 'bjp_gm_dept'
   | 'bjp_gm_finance'
   | 'technical_director'
@@ -39,6 +44,8 @@ export type CreatedBudgetChangeProposal = {
   title: string;
   refNumber?: string;
 };
+
+type BudgetChangeCreateStatus = 'SUBMITTED' | 'SUBMITTED_TO_MANAGER' | 'DRAFT';
 
 export type BudgetChangeListRow = {
   id: number;
@@ -83,6 +90,7 @@ export type BudgetChangeNotification = {
   proposal_id: number | null;
   is_read: boolean;
   created_at: string | null;
+  url?: string | null;
 };
 
 type BudgetChangeCategory =
@@ -113,6 +121,7 @@ type DelegationOptions = {
   endDate?: string;
 };
 
+const defaultBaseUrl = 'https://localhost:5333';
 const budgetChangePath = '/budgetchange';
 const budgetChangeTableSelector = '#bcTable, #baplTable';
 
@@ -120,13 +129,13 @@ export async function loginBudgetChange(page: Page, key: BudgetChangeCredentialK
   const credential = getBudgetChangeCredential(key);
   let lastError: unknown;
 
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       lastError = undefined;
       await page.evaluate(() => window.stop()).catch(() => undefined);
       await page.context().clearCookies();
       await loginAs(page, credential);
-      await page.goto(budgetChangePath, { waitUntil: 'domcontentloaded' }).catch(() => undefined);
+      await page.goto(toBudgetChangeUrl(budgetChangePath), { waitUntil: 'domcontentloaded' }).catch(() => undefined);
 
       if (await waitForBudgetChangeTable(page, 15_000)) {
         return;
@@ -147,7 +156,8 @@ export async function loginBudgetChange(page: Page, key: BudgetChangeCredentialK
 export async function createBudgetChangeProposal(
   page: Page,
   scenario: BudgetChangeCreateScenario,
-  proposalTitle = uniqueBudgetChangeTitle(scenario.flowId)
+  proposalTitle = uniqueBudgetChangeTitle(scenario.flowId),
+  submitStatus: BudgetChangeCreateStatus = 'SUBMITTED'
 ): Promise<CreatedBudgetChangeProposal> {
   await gotoWithRetries(page, `${budgetChangePath}/create`);
   await expect(page.locator('#budget-change-form')).toBeVisible({ timeout: 30_000 });
@@ -161,11 +171,15 @@ export async function createBudgetChangeProposal(
     { timeout: 60_000 }
   );
 
-  await page.locator('button[data-status="SUBMITTED"]').click();
+  await page.locator(`button[data-status="${submitStatus}"]`).click();
   const storeResponse = await storeResponsePromise;
-  expect(storeResponse.ok(), `expected store proposal to succeed, got HTTP ${storeResponse.status()}`).toBeTruthy();
+  const storeResponseText = await storeResponse.text();
+  expect(
+    storeResponse.ok(),
+    `expected store proposal to succeed, got HTTP ${storeResponse.status()} with body ${storeResponseText}`
+  ).toBeTruthy();
 
-  const payload = await storeResponse.json();
+  const payload = JSON.parse(storeResponseText);
   expect(typeof payload.id, `expected created proposal id, got ${JSON.stringify(payload)}`).toBe('number');
 
   await clickSweetAlertConfirmIfVisible(page);
@@ -242,6 +256,31 @@ export async function assertCurrentApproval(
 export async function openBudgetChangeProposal(page: Page, proposalId: number): Promise<void> {
   await gotoWithRetries(page, `/budgetchange/view-proposal?id=${proposalId}`);
   await expect(page.locator('body')).toContainText('Budget Change', { timeout: 30_000 });
+}
+
+export async function openBudgetChangeProposalFromNotification(
+  page: Page,
+  matcher: NotificationMatcher,
+  timeoutMs = 30_000
+): Promise<BudgetChangeNotification> {
+  const notification = await assertBudgetChangeNotification(page, matcher, timeoutMs);
+  if (!notification.proposal_id) {
+    throw new Error(`Notification ${notification.id} does not contain proposal_id.`);
+  }
+
+  await ensureBudgetChangeList(page);
+  await clickSweetAlertConfirmIfVisible(page);
+  await openGlobalAppNotification(page, 'budgetchange', notification);
+  const targetPath = notification.url ? normalizePath(new URL(notification.url, 'https://localhost').pathname) : '/budgetchange/view-proposal';
+  await page.waitForURL(
+    (url) =>
+      normalizePath(url.pathname) === targetPath &&
+      url.searchParams.get('id') === String(notification.proposal_id),
+    { timeout: 30_000 }
+  );
+  await expect(page.locator('body')).toContainText('Budget Change', { timeout: 30_000 });
+
+  return notification;
 }
 
 export async function submitBudgetChangeApprovalAction(
@@ -728,11 +767,27 @@ function getEffectiveStatusEntry(
 
 async function getCurrentBudgetChangeUserId(page: Page): Promise<number> {
   await ensureBudgetChangeList(page);
-  const href = await page.locator('a[href*="/budgetchange/all-notifications?user_id="]').first().getAttribute('href');
-  const rawUserId = href ? new URL(href, 'https://localhost').searchParams.get('user_id') : null;
+  const rawUserId = await page.evaluate(() => {
+    const html = document.documentElement.innerHTML;
+    const patterns = [
+      /userId\s*=\s*["'](\d+)["']/,
+      /user_id\s*=\s*["'](\d+)["']/,
+      /user_id["']?\s*:\s*["'](\d+)["']/,
+      /user_id["']?\s*==\s*["'](\d+)["']/
+    ];
+
+    for (const pattern of patterns) {
+      const match = html.match(pattern);
+      if (match?.[1]) {
+        return match[1];
+      }
+    }
+
+    return null;
+  });
 
   if (!rawUserId || !/^\d+$/.test(rawUserId)) {
-    throw new Error(`Could not determine current Budget Change user id from notification link: ${href}`);
+    throw new Error('Could not determine current Budget Change user id from page.');
   }
 
   return Number(rawUserId);
@@ -741,10 +796,7 @@ async function getCurrentBudgetChangeUserId(page: Page): Promise<number> {
 async function assertNotificationVisibleInBell(page: Page, notification: BudgetChangeNotification): Promise<void> {
   await ensureBudgetChangeList(page);
   await clickSweetAlertConfirmIfVisible(page);
-  await page.locator('#notificationBell').click();
-  const dropdown = page.locator('#notificationDropdown');
-  await expect(dropdown).toBeVisible({ timeout: 10_000 });
-  await expect(page.locator('#notificationList')).toContainText(notification.message, { timeout: 10_000 });
+  await assertGlobalAppNotificationVisible(page, 'budgetchange', notification);
 }
 
 function notificationMatches(notification: BudgetChangeNotification, matcher: NotificationMatcher): boolean {
@@ -849,7 +901,7 @@ async function gotoWithRetries(page: Page, path: string, attempts = 3): Promise<
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      await page.goto(path, { waitUntil: 'domcontentloaded' });
+      await page.goto(toBudgetChangeUrl(path), { waitUntil: 'domcontentloaded' });
       return;
     } catch (error) {
       lastError = error;
@@ -872,4 +924,17 @@ function offsetBudgetChangeDate(days: number): string {
   const date = new Date();
   date.setDate(date.getDate() + days);
   return date.toISOString().slice(0, 10);
+}
+
+function toBudgetChangeUrl(pathname: string): string {
+  const normalizedPathname = pathname === budgetChangePath ? `${budgetChangePath}/` : pathname;
+  const baseUrl = new URL(process.env.BASE_URL ?? defaultBaseUrl);
+  const targetUrl = new URL(normalizedPathname, baseUrl);
+
+  if (targetUrl.hostname === baseUrl.hostname) {
+    targetUrl.protocol = baseUrl.protocol;
+    targetUrl.port = baseUrl.port;
+  }
+
+  return targetUrl.toString();
 }

@@ -4,3 +4,5 @@ playwright-report/
 blob-report/
 tests/storage-states/*
 !tests/storage-states/.gitkeep
+
+.env

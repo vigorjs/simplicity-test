@@ -9,7 +9,8 @@ import {
   assertPmsNotification,
   assertProposalVisibleInPmsList,
   loginPms,
-  openPmsNotification
+  openPmsNotification,
+  pmsLeaderAssignmentTitlePattern
 } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'PMS workflow tests mutate data and run once.');
@@ -27,7 +28,7 @@ test('Form41 ENG revision notifies staff and can be resubmitted for leader revie
   const leaderNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'work_form41',
-    titleIncludes: /Engineering Leader Assignment/
+    titleIncludes: pmsLeaderAssignmentTitlePattern
   }, 60_000);
   await openPmsNotification(page, leaderNotification);
   const revisedItemId = await reviewFirstForm41Item(
@@ -51,7 +52,7 @@ test('Form41 ENG revision notifies staff and can be resubmitted for leader revie
   const resubmittedReviewNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'work_form41',
-    titleIncludes: /Engineering Leader Assignment/
+    titleIncludes: pmsLeaderAssignmentTitlePattern
   }, 60_000);
   await openPmsNotification(page, resubmittedReviewNotification);
 

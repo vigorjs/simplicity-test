@@ -13,7 +13,7 @@
     "test:auth:pms": "playwright test tests/auth/pms.auth.spec.ts --project=chromium --workers=1",
     "test:pms": "playwright test tests/addons/pms --project=chromium --workers=1",
     "test:pms:form40": "playwright test tests/addons/pms/form40-create-proposal.spec.ts tests/addons/pms/form40-workflow.spec.ts --project=chromium --workers=1",
-    "test:pms:form41": "playwright test tests/addons/pms/form41-workflow.spec.ts tests/addons/pms/form41-implementation-workflow.spec.ts --project=chromium --workers=1",
+    "test:pms:form41": "playwright test tests/addons/pms/form41-workflow.spec.ts tests/addons/pms/form41-implementation-workflow.spec.ts tests/addons/pms/form41-post-form40-workflow.spec.ts --project=chromium --workers=1",
     "report": "playwright show-report"
   },
   "devDependencies": {

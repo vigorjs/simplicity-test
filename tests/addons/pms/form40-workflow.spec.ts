@@ -7,6 +7,10 @@ import {
   createBudgetaryProposal,
   loginPms,
   openPmsNotification,
+  pmsApprovalRequiredTitlePattern,
+  pmsForm41AssignmentTitlePattern,
+  pmsLeaderAssignmentTitlePattern,
+  pmsProposalRejectedTitlePattern,
   resubmitProposal,
   submitApprovalAction
 } from './helpers';
@@ -23,7 +27,7 @@ test('Form40 can move from Applicant submission to Dept Leader approval and Dept
   const leaderNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'approval_form40',
-    titleIncludes: /Proposal Pending Review/
+    titleIncludes: pmsApprovalRequiredTitlePattern
   });
   await openPmsNotification(page, leaderNotification);
   await submitApprovalAction(page, 'APPROVED', 'E2E Dept Leader approval');
@@ -33,7 +37,7 @@ test('Form40 can move from Applicant submission to Dept Leader approval and Dept
   const managerQueueNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'approval_manager_form40',
-    titleIncludes: /Proposal Pending Review/
+    titleIncludes: pmsApprovalRequiredTitlePattern
   });
   await openPmsNotification(page, managerQueueNotification);
 });
@@ -46,7 +50,7 @@ test('Form40 can move from Dept Manager approval to ENG Manager assignment queue
   const managerNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'approval_manager_form40',
-    titleIncludes: /Proposal Pending Review/
+    titleIncludes: pmsApprovalRequiredTitlePattern
   });
   await openPmsNotification(page, managerNotification);
   await submitApprovalAction(page, 'APPROVED', 'E2E Dept Manager approval');
@@ -56,7 +60,7 @@ test('Form40 can move from Dept Manager approval to ENG Manager assignment queue
   const engManagerQueueNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'assignment_leader',
-    titleIncludes: /Engineering Leader Assignment Required/
+    titleIncludes: pmsLeaderAssignmentTitlePattern
   });
   await openPmsNotification(page, engManagerQueueNotification);
 });
@@ -109,7 +113,7 @@ test('Dept Leader can reject a proposal and Applicant receives rejection notific
   const rejectedNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'rejected_form40',
-    titleIncludes: /Proposal Rejected/
+    titleIncludes: pmsProposalRejectedTitlePattern
   });
   await openPmsNotification(page, rejectedNotification);
 });
@@ -162,7 +166,7 @@ test('Dept Manager can reject a proposal and Applicant receives rejection notifi
   const rejectedNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'rejected_form40',
-    titleIncludes: /Proposal Rejected/
+    titleIncludes: pmsProposalRejectedTitlePattern
   });
   await openPmsNotification(page, rejectedNotification);
 });
@@ -175,7 +179,7 @@ test('ENG Manager can assign ENG Leader and ENG Leader can assign Form41 to ENG 
   const engManagerNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'assignment_leader',
-    titleIncludes: /Engineering Leader Assignment Required/
+    titleIncludes: pmsLeaderAssignmentTitlePattern
   });
   await openPmsNotification(page, engManagerNotification);
   await assignEngineeringLeader(page);
@@ -185,7 +189,7 @@ test('ENG Manager can assign ENG Leader and ENG Leader can assign Form41 to ENG 
   const engLeaderNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'work_form41',
-    titleIncludes: /Engineering Leader Assignment/
+    titleIncludes: pmsLeaderAssignmentTitlePattern
   });
   await openPmsNotification(page, engLeaderNotification);
   await assignEngineeringStaffForForm41(page);
@@ -195,7 +199,7 @@ test('ENG Manager can assign ENG Leader and ENG Leader can assign Form41 to ENG 
   const engStaffNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'work_form41',
-    titleIncludes: /Form 41 Assignment/
+    titleIncludes: pmsForm41AssignmentTitlePattern
   });
   await openPmsNotification(page, engStaffNotification);
 });

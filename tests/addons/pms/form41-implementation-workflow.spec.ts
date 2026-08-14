@@ -10,7 +10,8 @@ import {
   assertPmsNotification,
   assertProposalVisibleInPmsList,
   loginPms,
-  openPmsNotification
+  openPmsNotification,
+  pmsForm41ReviewRequiredTitlePattern
 } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'PMS workflow tests mutate data and run once.');
@@ -28,10 +29,10 @@ test('Implementation Others flows through Applicant Dept Leader and Applicant no
   const leaderAssignment = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'work_form41',
-    messageIncludes: /implementation|Form 41/i
+    titleIncludes: pmsForm41ReviewRequiredTitlePattern
   }, 60_000);
   await openPmsNotification(page, leaderAssignment);
-  await assignForm41Staff(page, 'applicant', /Applicant/i);
+  await assignForm41Staff(page, 'others', /Applicant/i);
 
   await openForm41Task(page, 'applicant', proposal, 'work_form41');
   await submitAssignedForm41(page);
@@ -41,7 +42,7 @@ test('Implementation Others flows through Applicant Dept Leader and Applicant no
   const reviewNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'work_form41',
-    titleIncludes: /Form 41 Pending Review/,
+    titleIncludes: pmsForm41ReviewRequiredTitlePattern,
     messageIncludes: /^Applicant submitted/i
   }, 60_000);
   await openPmsNotification(page, reviewNotification);

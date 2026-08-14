@@ -3,8 +3,10 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { CredentialScope, TestCredential } from './credentials';
 
+const defaultBaseUrl = 'https://localhost:5333';
+
 export async function loginAs(page: Page, credential: TestCredential): Promise<void> {
-  await page.goto('/login', { waitUntil: 'domcontentloaded' });
+  await page.goto(toAbsoluteUrl('/login'), { waitUntil: 'domcontentloaded' });
   const loginForm = page.locator('form').filter({ has: page.locator('#username') });
 
   await loginForm.locator('#username').fill(credential.username);
@@ -79,4 +81,16 @@ export function storageStatePath(scope: CredentialScope, key: string): string {
 
 function slugify(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function toAbsoluteUrl(pathname: string): string {
+  const baseUrl = new URL(process.env.BASE_URL ?? defaultBaseUrl);
+  const targetUrl = new URL(pathname, baseUrl);
+
+  if (targetUrl.hostname === baseUrl.hostname) {
+    targetUrl.protocol = baseUrl.protocol;
+    targetUrl.port = baseUrl.port;
+  }
+
+  return targetUrl.toString();
 }

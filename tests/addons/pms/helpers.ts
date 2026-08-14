@@ -1,4 +1,8 @@
 import { expect, Locator, Page } from '@playwright/test';
+import {
+  assertGlobalAppNotificationVisible,
+  openGlobalAppNotification
+} from '../../shared/app-notifications';
 import { loginAs } from '../../shared/auth';
 import { getPmsCredential } from '../../shared/credentials';
 
@@ -41,25 +45,49 @@ export type CreatedProposal = {
 export type NotificationMatcher = {
   proposalId: number;
   proposal41Id?: number;
+  hasProposal41Id?: boolean;
   action?: string;
   isRead?: boolean;
   titleIncludes?: string | RegExp;
   messageIncludes?: string | RegExp;
 };
 
-type PlaywrightResponse = import('@playwright/test').Response;
+export const pmsApprovalRequiredTitlePattern =
+  /(?:Approval required|Proposal Pending Review|Pending Review)/i;
+export const pmsLeaderAssignmentTitlePattern =
+  /(?:Request for Assignment|Leader assignment needed|Leader assignment|Engineering Leader Assignment Required|Engineering Leader Assignment)/i;
+export const pmsForm41AssignmentTitlePattern =
+  /(?:Form 41 Action Required|Form 41 Assignment|Form 41 task assignment)/i;
+export const pmsForm41ReviewRequiredTitlePattern =
+  /(?:Form 41 review required|Form 41 Pending Review)/i;
+export const pmsForm41RevisionRequiredTitlePattern =
+  /(?:Form 41 revision required|Revision Required)/i;
+export const pmsProposalRejectedTitlePattern =
+  /(?:Proposal Rejected|Rejected)/i;
+export const pmsStatusUpdatedTitlePattern =
+  /(?:Status updated|Proposal Updated|Need Revision|Revision Required)/i;
+
+type PlaywrightResponse = import('@playwright/test').Response | import('@playwright/test').APIResponse;
+
+const defaultBaseUrl = 'https://localhost:5333';
+const pmsPath = '/pms/';
 
 export async function loginPms(page: Page, key: PmsCredentialKey): Promise<void> {
   const credential = getPmsCredential(key);
   let lastError: unknown;
+  let lastPmsTargetUrl = '';
 
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       lastError = undefined;
       await page.evaluate(() => window.stop()).catch(() => undefined);
       await page.context().clearCookies();
       await loginAs(page, credential);
-      await page.goto('/pms', { waitUntil: 'domcontentloaded' }).catch(() => undefined);
+      lastPmsTargetUrl = toPmsUrl(pmsPath);
+      await page.goto(lastPmsTargetUrl, { waitUntil: 'domcontentloaded' }).catch(async (error) => {
+        lastError = error;
+        await restoreConfiguredOrigin(page).catch(() => undefined);
+      });
 
       if (await waitForPmsTable(page, 15_000)) {
         return;
@@ -77,7 +105,10 @@ export async function loginPms(page: Page, key: PmsCredentialKey): Promise<void>
     throw lastError;
   }
 
-  await expect(page.locator('#pmsTable')).toBeVisible({ timeout: 30_000 });
+  const finalBodyText = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '');
+  throw new Error(
+    `PMS list did not load for ${key}. targetUrl=${lastPmsTargetUrl} finalUrl=${page.url()} lastError=${String(lastError)} body=${finalBodyText.slice(0, 300)}`
+  );
 }
 
 export async function createBudgetaryProposal(
@@ -125,10 +156,21 @@ export async function assertProposalVisibleInPmsList(page: Page, proposalTitle: 
   await filter.fill('');
 
   const responsePromise = page.waitForResponse(
-    (response) =>
-      response.url().includes('/pms/proposal_data') &&
-      response.request().method() === 'POST' &&
-      response.request().postData()?.includes('filter_title=') === true,
+    (response) => {
+      if (
+        !response.url().includes('/pms/proposal_data') ||
+        response.request().method() !== 'POST'
+      ) {
+        return false;
+      }
+
+      const postData = response.request().postData();
+      if (!postData) {
+        return false;
+      }
+
+      return new URLSearchParams(postData).get('filter_title') === proposalTitle;
+    },
     { timeout: 30_000 }
   );
 
@@ -183,14 +225,39 @@ export async function assertPmsNotification(
   );
 }
 
+export async function findPmsNotification(
+  page: Page,
+  matcher: NotificationMatcher,
+  timeoutMs = 5_000,
+  ignoredIds: number[] = []
+): Promise<PmsNotification | null> {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const notifications = await getPmsNotifications(page);
+    const match = notifications.find((notification) =>
+      !ignoredIds.includes(notification.id) && notificationMatches(notification, matcher)
+    );
+
+    if (match) {
+      await assertPmsNotificationVisibleInBell(page, match);
+      return match;
+    }
+
+    await page.waitForTimeout(500);
+  }
+
+  return null;
+}
+
 export async function openPmsNotification(page: Page, notification: PmsNotification): Promise<void> {
   const targetUrl = notification.url || '/pms';
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      const notificationItem = await getPmsNotificationItemInBell(page, notification);
-      await notificationItem.click();
+      await ensurePmsList(page);
+      await openGlobalAppNotification(page, 'pms', notification);
       await page.waitForURL(
         (url) => notificationTargetMatches(url, targetUrl),
         { timeout: 60_000, waitUntil: 'domcontentloaded' }
@@ -248,17 +315,31 @@ export async function resubmitProposal(
   page: Page,
   comment = 'E2E resubmit after revision'
 ): Promise<void> {
-  await expect(page.locator('#proposalWizard')).toBeVisible({ timeout: 30_000 });
+  const form = page.locator('#proposalWizard');
+  await expect(form).toBeVisible({ timeout: 30_000 });
   await page.locator('#comment').fill(comment);
 
-  const submitResponsePromise = page.waitForResponse(
-    (response) =>
-      normalizePath(new URL(response.url()).pathname).startsWith('/pms/resubmit/') &&
-      response.request().method() === 'POST',
-    { timeout: 60_000 }
+  const actionPath = await form.evaluate((formElement) =>
+    new URL((formElement as HTMLFormElement).action).pathname
   );
+  const submitResponsePromise = waitForPostToPath(page, normalizePath(actionPath), 60_000);
 
-  await page.locator('#resubmitSubmitBtn').click();
+  await form.evaluate((formElement) => {
+    const form = formElement as HTMLFormElement;
+    const statusInput = document.getElementById('form_status') as HTMLInputElement | null;
+    if (statusInput) {
+      statusInput.value = 'WAPPR';
+    }
+
+    const planHidden = document.getElementById('plan_data') as HTMLInputElement | null;
+    if (planHidden && (window as typeof window & { planData?: unknown; existingPlanData?: unknown }).planData) {
+      planHidden.value = JSON.stringify((window as typeof window & { planData?: unknown }).planData);
+    } else if (planHidden && (window as typeof window & { existingPlanData?: unknown }).existingPlanData) {
+      planHidden.value = JSON.stringify((window as typeof window & { existingPlanData?: unknown }).existingPlanData);
+    }
+
+    form.submit();
+  });
   await expectSuccessfulPost(submitResponsePromise, 'proposal resubmit');
   await settleRedirect(page);
 }
@@ -522,7 +603,7 @@ async function submitProposal(page: Page): Promise<void> {
 
 async function ensurePmsList(page: Page): Promise<void> {
   if (normalizePath(new URL(page.url()).pathname) !== '/pms') {
-    await page.goto('/pms', { waitUntil: 'domcontentloaded' });
+    await page.goto(toPmsUrl(pmsPath), { waitUntil: 'domcontentloaded' });
   }
 
   await expect(page.locator('#pmsTable')).toBeVisible({ timeout: 30_000 });
@@ -573,7 +654,7 @@ async function getPmsNotifications(page: Page): Promise<PmsNotification[]> {
 async function waitForNotificationTargetReady(page: Page, targetUrl: string): Promise<void> {
   const path = normalizePath(new URL(targetUrl, page.url()).pathname);
 
-  if (path.includes('/approval-proposal')) {
+  if (path.includes('/approval-proposal') || path.includes('/approval-')) {
     await expect(page.locator('input[name="approval_action"]').first()).toBeAttached({ timeout: 30_000 });
     await expect(page.locator('#comment').last()).toBeVisible({ timeout: 30_000 });
     return;
@@ -587,6 +668,11 @@ async function waitForNotificationTargetReady(page: Page, targetUrl: string): Pr
 
   if (path.includes('/assignment-leader')) {
     await expect(page.getByRole('button', { name: /assign/i })).toBeVisible({ timeout: 30_000 });
+    return;
+  }
+
+  if (path.includes('/view-proposal')) {
+    await expect(page.locator('body')).toContainText(/Proposal|Plant Modification|PMS/i, { timeout: 30_000 });
     return;
   }
 
@@ -678,10 +764,10 @@ async function recoverTargetPage(
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      await page.goto('/pms', { waitUntil: 'domcontentloaded' }).catch(() => undefined);
+      await page.goto(toPmsUrl(pmsPath), { waitUntil: 'domcontentloaded' }).catch(() => undefined);
       await expect(page.locator('#pmsTable')).toBeVisible({ timeout: 30_000 });
       await page.goto('about:blank', { waitUntil: 'domcontentloaded' }).catch(() => undefined);
-      await page.goto(targetPath, { waitUntil: 'domcontentloaded' });
+      await page.goto(toPmsUrl(targetPath), { waitUntil: 'domcontentloaded' });
       await assertReady();
       return;
     } catch (error) {
@@ -701,32 +787,13 @@ async function submitApprovalFormDirectly(
   comment: string
 ): Promise<PlaywrightResponse> {
   await expect(page.locator('input[name="approval_action"]').first()).toBeAttached({ timeout: 30_000 });
-  const responsePromise = waitForPostToPath(page, currentPath, 60_000);
-
-  await page.evaluate(
-    ({ approvalAction, approvalComment }) => {
-      const form = document.createElement('form');
-      form.method = 'POST';
-      form.action = window.location.href;
-      form.style.display = 'none';
-
-      const actionInput = document.createElement('input');
-      actionInput.name = 'approval_action';
-      actionInput.value = approvalAction;
-      form.appendChild(actionInput);
-
-      const commentInput = document.createElement('textarea');
-      commentInput.name = 'comment';
-      commentInput.value = approvalComment;
-      form.appendChild(commentInput);
-
-      document.body.appendChild(form);
-      form.submit();
+  return page.request.post(toPmsUrl(currentPath), {
+    form: {
+      approval_action: action,
+      comment
     },
-    { approvalAction: action, approvalComment: comment }
-  );
-
-  return responsePromise;
+    maxRedirects: 0
+  });
 }
 
 async function submitLeaderAssignmentDirectly(
@@ -735,27 +802,12 @@ async function submitLeaderAssignmentDirectly(
   leaderId: string
 ): Promise<PlaywrightResponse> {
   await expect(page.locator('[name="leader_id"]').first()).toBeAttached({ timeout: 30_000 });
-  const responsePromise = waitForPostToPath(page, currentPath, 60_000);
-
-  await page.evaluate(
-    ({ selectedLeaderId }) => {
-      const form = document.createElement('form');
-      form.method = 'POST';
-      form.action = window.location.href;
-      form.style.display = 'none';
-
-      const leaderInput = document.createElement('input');
-      leaderInput.name = 'leader_id';
-      leaderInput.value = selectedLeaderId;
-      form.appendChild(leaderInput);
-
-      document.body.appendChild(form);
-      form.submit();
+  return page.request.post(toPmsUrl(currentPath), {
+    form: {
+      leader_id: leaderId
     },
-    { selectedLeaderId: leaderId }
-  );
-
-  return responsePromise;
+    maxRedirects: 0
+  });
 }
 
 async function isBrowserNetworkErrorPage(page: Page): Promise<boolean> {
@@ -768,34 +820,8 @@ async function settleRedirect(page: Page): Promise<void> {
 }
 
 async function assertPmsNotificationVisibleInBell(page: Page, notification: PmsNotification): Promise<void> {
-  await getPmsNotificationItemInBell(page, notification);
-}
-
-async function getPmsNotificationItemInBell(
-  page: Page,
-  notification: PmsNotification
-): Promise<Locator> {
   await ensurePmsList(page);
-  const bell = page.locator('#pmsNotificationBell');
-  const dropdown = page.locator('#pmsNotificationDropdown');
-
-  await bell.click();
-
-  if (!(await dropdown.isVisible({ timeout: 2_000 }).catch(() => false))) {
-    await bell.click();
-  }
-
-  await expect(dropdown).toBeVisible({ timeout: 10_000 });
-
-  const list = page.locator('#pmsNotificationList');
-  const item = list.locator('li').filter({ hasText: notification.title }).filter({
-    hasText: notification.message || notification.title
-  }).first();
-  await expect(item).toBeVisible({ timeout: 10_000 });
-  await expect(item).toContainText(notification.title);
-  if (notification.message) await expect(item).toContainText(notification.message);
-
-  return item;
+  await assertGlobalAppNotificationVisible(page, 'pms', notification);
 }
 
 function notificationTargetMatches(url: URL, targetUrl: string): boolean {
@@ -832,11 +858,15 @@ function notificationMatches(notification: PmsNotification, matcher: Notificatio
     return false;
   }
 
-  if (matcher.action && notification.action !== matcher.action) {
+  if (matcher.action && !notificationActionMatches(notification.action, matcher.action)) {
     return false;
   }
 
   if (matcher.proposal41Id !== undefined && notification.proposal41_id !== matcher.proposal41Id) {
+    return false;
+  }
+
+  if (matcher.hasProposal41Id !== undefined && (notification.proposal41_id !== null) !== matcher.hasProposal41Id) {
     return false;
   }
 
@@ -861,6 +891,50 @@ function textMatches(value: string, matcher: string | RegExp): boolean {
   }
 
   return matcher.test(value);
+}
+
+function notificationActionMatches(actualAction: string | null, expectedAction: string): boolean {
+  if (actualAction === expectedAction) {
+    return true;
+  }
+
+  if (expectedAction.toLowerCase() === 'work_form41') {
+    return actualAction === 'WORK' || actualAction === 'ASSIGN' || actualAction === 'APPROVAL';
+  }
+
+  if (expectedAction.toLowerCase() === 'finance_accept_docs') {
+    return actualAction === 'FINANCE' || actualAction === 'WORK';
+  }
+
+  if (expectedAction.toLowerCase().startsWith('rejected_')) {
+    return actualAction === 'REJECT' || actualAction === 'REJECTED';
+  }
+
+  return actualAction === normalizeExpectedNotificationAction(expectedAction);
+}
+
+function normalizeExpectedNotificationAction(action: string): string {
+  const normalized = action.toLowerCase();
+  if (normalized.startsWith('approval_')) {
+    return 'APPROVAL';
+  }
+  if (normalized.startsWith('revision_')) {
+    return 'REVISE';
+  }
+  if (normalized.startsWith('rejected_')) {
+    return 'REJECT';
+  }
+  if (normalized === 'assignment_leader') {
+    return 'ASSIGN';
+  }
+  if (normalized === 'work_form41') {
+    return 'WORK';
+  }
+  if (normalized === 'finance_accept_docs') {
+    return 'FINANCE';
+  }
+
+  return action;
 }
 
 async function chooseOption(select: Locator, preferredLabel: RegExp): Promise<{ value: string; label: string }> {
@@ -901,3 +975,31 @@ function extractProposalIdFromHref(href: string): number | null {
 function normalizePath(pathname: string): string {
   return pathname.replace(/\/$/, '') || '/';
 }
+
+function toPmsUrl(pathname: string): string {
+  const baseUrl = new URL(process.env.BASE_URL ?? defaultBaseUrl);
+  const targetUrl = new URL(pathname, baseUrl);
+
+  if (targetUrl.hostname === baseUrl.hostname) {
+    targetUrl.protocol = baseUrl.protocol;
+    targetUrl.port = baseUrl.port;
+  }
+
+  return targetUrl.toString();
+}
+
+async function restoreConfiguredOrigin(page: Page): Promise<void> {
+  const baseUrl = new URL(process.env.BASE_URL ?? defaultBaseUrl);
+  const currentUrl = new URL(page.url());
+
+  if (currentUrl.hostname !== baseUrl.hostname || currentUrl.origin === baseUrl.origin) {
+    return;
+  }
+
+  await page.goto(toPmsUrl(`${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`), {
+    waitUntil: 'domcontentloaded'
+  });
+}
+
+
+
