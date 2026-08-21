@@ -53,7 +53,7 @@ export type NotificationMatcher = {
 };
 
 export const pmsApprovalRequiredTitlePattern =
-  /(?:Approval required|Proposal Pending Review|Pending Review)/i;
+  /(?:Request For Approval|Approval required|Proposal Pending Review|Pending Review)/i;
 export const pmsLeaderAssignmentTitlePattern =
   /(?:Request for Assignment|Leader assignment needed|Leader assignment|Engineering Leader Assignment Required|Engineering Leader Assignment)/i;
 export const pmsForm41AssignmentTitlePattern =

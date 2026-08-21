@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-export type CredentialScope = 'main' | 'pms' | 'budgetchange';
+export type CredentialScope = 'main' | 'pms' | 'budgetchange' | 'powerrace';
 
 export type TestCredential = {
   key: string;
@@ -25,7 +25,8 @@ type EnvMap = Record<string, string>;
 const envFileByScope: Record<CredentialScope, string> = {
   main: 'env.main.test',
   pms: 'env.pms.test',
-  budgetchange: '.env.budgetchange.test'
+  budgetchange: '.env.budgetchange.test',
+  powerrace: 'env.powerrace.test'
 };
 
 export function getMainCredential(key?: string): TestCredential {
@@ -51,6 +52,16 @@ export function getBudgetChangeCredential(key?: string): TestCredential {
 export function getAllBudgetChangeCredentials(): TestCredential[] {
   const env = readCredentialEnv('budgetchange');
   return getCredentialKeys(env, 'BUDGETCHANGE').map((key) => getCredential(env, 'BUDGETCHANGE', key));
+}
+
+export function getPowerRaceCredential(key?: string): TestCredential {
+  const env = readCredentialEnv('powerrace');
+  return getCredential(env, 'POWERRACE', key ?? env.POWERRACE_DEFAULT_USER ?? 'risk_creator');
+}
+
+export function getAllPowerRaceCredentials(): TestCredential[] {
+  const env = readCredentialEnv('powerrace');
+  return getCredentialKeys(env, 'POWERRACE').map((key) => getCredential(env, 'POWERRACE', key));
 }
 
 function readCredentialEnv(scope: CredentialScope): EnvMap {
@@ -85,7 +96,11 @@ function parseEnvFile(content: string): EnvMap {
   }, {});
 }
 
-function getCredential(env: EnvMap, scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE', key: string): TestCredential {
+function getCredential(
+  env: EnvMap,
+  scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE' | 'POWERRACE',
+  key: string
+): TestCredential {
   const token = toEnvToken(key);
   const prefix = `${scopePrefix}_USER_${token}`;
   const domain = optionalEnv(env, `${prefix}_DOMAIN`);
@@ -121,7 +136,10 @@ function getCredential(env: EnvMap, scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE'
   };
 }
 
-function getCredentialKeys(env: EnvMap, scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE'): string[] {
+function getCredentialKeys(
+  env: EnvMap,
+  scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE' | 'POWERRACE'
+): string[] {
   const value = requiredEnv(env, `${scopePrefix}_USER_KEYS`);
   return value.split(',').map((key) => key.trim()).filter(Boolean);
 }
