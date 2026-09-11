@@ -6,3 +6,4 @@ tests/storage-states/*
 !tests/storage-states/.gitkeep
 
 .env
+env.itticketing.test

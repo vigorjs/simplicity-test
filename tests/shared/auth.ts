@@ -5,8 +5,20 @@ import { CredentialScope, TestCredential } from './credentials';
 
 const defaultBaseUrl = 'https://localhost:5333';
 
-export async function loginAs(page: Page, credential: TestCredential): Promise<void> {
-  await page.goto(toAbsoluteUrl('/login'), { waitUntil: 'domcontentloaded' });
+export async function loginAs(
+  page: Page,
+  credential: TestCredential,
+  redirectPath = '/'
+): Promise<void> {
+  await page.evaluate(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+  }).catch(() => undefined);
+  await page.goto('about:blank');
+  await page.context().clearCookies();
+  const loginUrl = new URL(toAbsoluteUrl('/login'));
+  loginUrl.searchParams.set('redirectUri', redirectPath);
+  await page.goto(loginUrl.toString(), { waitUntil: 'domcontentloaded' });
   const loginForm = page.locator('form').filter({ has: page.locator('#username') });
 
   await loginForm.locator('#username').fill(credential.username);
@@ -17,12 +29,49 @@ export async function loginAs(page: Page, credential: TestCredential): Promise<v
     { timeout: 15_000 }
   ).catch(() => undefined);
 
-  await Promise.all([
-    page.waitForURL((url) => !url.pathname.endsWith('/login'), { timeout: 15_000 }).catch(() => undefined),
-    loginForm.getByRole('button', { name: /^sign in$/i }).click()
-  ]);
+  await loginForm.getByRole('button', { name: /^sign in$/i }).click();
 
-  const authResponse = await authResponsePromise;
+  let authResponse = await authResponsePromise;
+  let authPayload = await authResponse?.json().catch(() => undefined) as
+    | { success?: boolean; redirect?: string; requires_domain?: boolean }
+    | undefined;
+
+  const domainModal = page.locator('#domain-modal-overlay');
+  if (authPayload?.requires_domain) {
+    await expect(domainModal).toBeVisible({ timeout: 10_000 });
+    if (!credential.domain) {
+      throw new Error(`Login requires a domain, but none is configured for ${credential.username}.`);
+    }
+
+    const domainSelect = domainModal.locator('#modal-domain-select');
+    const availableDomains = await domainSelect.locator('option').evaluateAll((options) =>
+      options.map((option) => (option as HTMLOptionElement).value)
+    );
+    const configuredDomain = availableDomains.find(
+      (domain) => domain.toLowerCase() === credential.domain!.toLowerCase()
+    );
+    if (!configuredDomain) {
+      throw new Error(
+        `Configured domain ${credential.domain} is not available for ${credential.username}. ` +
+        `Available domains: ${availableDomains.join(', ')}`
+      );
+    }
+
+    await domainSelect.selectOption(configuredDomain);
+    const domainAuthResponsePromise = page.waitForResponse(
+      (response) => response.url().includes('/auth'),
+      { timeout: 15_000 }
+    ).catch(() => undefined);
+    await domainModal.locator('#modal-submit-btn').click();
+    authResponse = await domainAuthResponsePromise;
+    authPayload = await authResponse?.json().catch(() => undefined) as
+      | { success?: boolean; redirect?: string; requires_domain?: boolean }
+      | undefined;
+  }
+
+  if (authPayload?.success) {
+    await page.goto(toAbsoluteUrl(redirectPath || authPayload.redirect || '/'), { waitUntil: 'domcontentloaded' });
+  }
 
   await assertLoggedIn(page, {
     authResponseStatus: authResponse?.status(),
@@ -44,10 +93,11 @@ export async function assertLoggedIn(
   }
 ): Promise<void> {
   await expect(page.locator('body')).toBeVisible();
-  const signInHeading = page.getByRole('heading', { name: /^sign in$/i });
+  const loginForm = page.locator('form').filter({ has: page.locator('#username') });
 
   try {
-    await expect(signInHeading).toBeHidden({ timeout: 15_000 });
+    await expect(loginForm).toBeHidden({ timeout: 15_000 });
+    await expect.poll(() => new URL(page.url()).pathname, { timeout: 15_000 }).not.toMatch(/\/login\/?$/);
   } catch (error) {
     const details = debugContext ? [
       `role=${debugContext.role}`,

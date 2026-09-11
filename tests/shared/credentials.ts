@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-export type CredentialScope = 'main' | 'pms' | 'budgetchange' | 'powerrace';
+export type CredentialScope = 'main' | 'pms' | 'budgetchange' | 'powerrace' | 'itticketing';
 
 export type TestCredential = {
   key: string;
@@ -26,7 +26,8 @@ const envFileByScope: Record<CredentialScope, string> = {
   main: 'env.main.test',
   pms: 'env.pms.test',
   budgetchange: '.env.budgetchange.test',
-  powerrace: 'env.powerrace.test'
+  powerrace: 'env.powerrace.test',
+  itticketing: 'env.itticketing.test'
 };
 
 export function getMainCredential(key?: string): TestCredential {
@@ -64,6 +65,18 @@ export function getAllPowerRaceCredentials(): TestCredential[] {
   return getCredentialKeys(env, 'POWERRACE').map((key) => getCredential(env, 'POWERRACE', key));
 }
 
+export function getItTicketingCredential(key?: string): TestCredential {
+  const env = readCredentialEnv('itticketing');
+  return getCredential(env, 'ITTICKETING', key ?? env.ITTICKETING_DEFAULT_USER ?? 'member');
+}
+
+export function getAllItTicketingCredentials(): TestCredential[] {
+  const env = readCredentialEnv('itticketing');
+  return getCredentialKeys(env, 'ITTICKETING').map((key) =>
+    getCredential(env, 'ITTICKETING', key)
+  );
+}
+
 function readCredentialEnv(scope: CredentialScope): EnvMap {
   const filePath = path.resolve(process.cwd(), envFileByScope[scope]);
 
@@ -98,7 +111,7 @@ function parseEnvFile(content: string): EnvMap {
 
 function getCredential(
   env: EnvMap,
-  scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE' | 'POWERRACE',
+  scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE' | 'POWERRACE' | 'ITTICKETING',
   key: string
 ): TestCredential {
   const token = toEnvToken(key);
@@ -138,7 +151,7 @@ function getCredential(
 
 function getCredentialKeys(
   env: EnvMap,
-  scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE' | 'POWERRACE'
+  scopePrefix: 'MAIN' | 'PMS' | 'BUDGETCHANGE' | 'POWERRACE' | 'ITTICKETING'
 ): string[] {
   const value = requiredEnv(env, `${scopePrefix}_USER_KEYS`);
   return value.split(',').map((key) => key.trim()).filter(Boolean);

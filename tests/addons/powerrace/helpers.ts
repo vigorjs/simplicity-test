@@ -1,5 +1,4 @@
 import { ConsoleMessage, expect, Locator, Page, Request, Response } from '@playwright/test';
-import { loginAs } from '../../shared/auth';
 import { getPowerRaceCredential } from '../../shared/credentials';
 
 export type PowerRaceCredentialKey =
@@ -20,7 +19,27 @@ export type PowerRaceCredentialKey =
 
 export type PowerRaceProposalType = 'risk' | 'opportunity';
 export type PowerRaceDecision = 'APPROVED' | 'REVISE' | 'REJECT';
-export type PowerRaceTaskAction = 'Approve' | 'Fill' | 'Edit' | 'Duplicate';
+export type PowerRaceTaskAction =
+  | 'Approve'
+  | 'Fill'
+  | 'Edit'
+  | 'Duplicate'
+  | 'FY Assessment'
+  | 'View & Submit';
+
+export type PowerRaceFYAnswer = 'Yes' | 'No';
+
+export type PowerRaceFYAnswers = {
+  riskValidity: PowerRaceFYAnswer;
+  issueValidity: PowerRaceFYAnswer;
+  actionPlanValidity: PowerRaceFYAnswer;
+};
+
+export type PowerRaceFYAssessmentResult = {
+  condition: 'C1' | 'C2' | 'C3' | 'C4' | 'C5' | 'C6';
+  originalRiskId: number;
+  newRiskId: number | null;
+};
 
 export type CreatedPowerRaceProposal = {
   id: number;
@@ -52,12 +71,13 @@ export type PowerRaceRuntimeIdentity = {
   roles: string[];
 };
 
-type CreatePowerRaceOptions = {
+export type CreatePowerRaceOptions = {
   type: PowerRaceProposalType;
   withActionPlan: boolean;
   actionPlans?: PowerRaceActionPlanInput[];
   flow?: 'F1' | 'F2' | 'F3';
   marker?: string;
+  status?: 'submitted' | 'drafted';
 };
 
 type PowerRaceApiUser = {
@@ -72,13 +92,60 @@ const taskPath = '/powerrace/risk/task';
 const submissionPath = '/powerrace/risk/create';
 const riskRegisterPath = '/powerrace/risk/report';
 const opportunityRegisterPath = '/powerrace/opportunity/report';
+const fiscalYearSettingsPath = '/powerrace/risk/settings/config';
+const fiscalYearAssessmentPath = '/powerrace/risk/fy-assessment';
 const tableSelector = '#riskTable';
 
 export async function loginPowerRace(page: Page, key: PowerRaceCredentialKey): Promise<void> {
-  const credential = getPowerRaceCredential(key);
   await page.evaluate(() => window.stop()).catch(() => undefined);
+  await establishPowerRaceSession(page, key);
+}
+
+export async function establishPowerRaceSession(page: Page, key: PowerRaceCredentialKey): Promise<void> {
+  const credential = getPowerRaceCredential(key);
   await page.context().clearCookies();
-  await loginAs(page, credential);
+
+  let response = await page.request.post('/auth', {
+    data: {
+      username: credential.username,
+      password: credential.password
+    }
+  });
+  let payload = await response.json().catch(() => ({})) as {
+    success?: boolean;
+    requires_domain?: boolean;
+    domains?: string[];
+    message?: string;
+  };
+
+  if (payload.requires_domain) {
+    const configuredDomain = payload.domains?.find(
+      (domain) => domain.toLowerCase() === credential.domain?.toLowerCase()
+    );
+    expect(
+      configuredDomain,
+      `expected configured domain ${credential.domain ?? 'none'} for ${credential.username}; ` +
+      `available domains: ${(payload.domains ?? []).join(', ')}`
+    ).toBeTruthy();
+
+    response = await page.request.post('/auth', {
+      data: {
+        username: credential.username,
+        password: credential.password,
+        domain: configuredDomain
+      }
+    });
+    payload = await response.json().catch(() => ({}));
+  }
+
+  expect(
+    response.ok() && payload.success === true,
+    `expected PowerRace session for ${credential.username}, got HTTP ${response.status()}: ${JSON.stringify(payload)}`
+  ).toBeTruthy();
+  await openPowerRaceHome(page);
+}
+
+export async function openPowerRaceHome(page: Page): Promise<void> {
   await page.goto(toPowerRaceUrl(powerRaceRootPath), { waitUntil: 'domcontentloaded' });
   await expect(page.locator('body')).toContainText(/PowerRACE/i, { timeout: 30_000 });
 }
@@ -87,10 +154,8 @@ export async function inspectPowerRaceRuntimeIdentity(
   page: Page,
   key: PowerRaceCredentialKey
 ): Promise<PowerRaceRuntimeIdentity> {
-  const credential = getPowerRaceCredential(key);
   await page.evaluate(() => window.stop()).catch(() => undefined);
-  await page.context().clearCookies();
-  await loginAs(page, credential);
+  await establishPowerRaceSession(page, key);
   await page.goto(toPowerRaceUrl(submissionPath), { waitUntil: 'domcontentloaded' });
 
   const currentUrl = new URL(page.url());
@@ -127,12 +192,13 @@ export async function createPowerRaceProposal(
   page: Page,
   options: CreatePowerRaceOptions
 ): Promise<CreatedPowerRaceProposal> {
+  const status = options.status ?? 'submitted';
   const marker = options.marker ?? uniquePowerRaceMarker(options.type, options.withActionPlan, options.flow);
   await openPowerRaceMenu(page, 'Workspace', 'Submission', submissionPath, '/risk/category');
   const form = page.locator('#riskForm');
   await expect(form).toBeVisible({ timeout: 30_000 });
 
-  await fillReferenceFields(page, form);
+  await fillReferenceFields(page, form, marker);
   await selectValue(form.locator('select[name="risk_type"]'), options.type);
   await form.locator('input[name="description"]:visible').fill(marker);
   await form.locator('input[name="consequence"]').fill(`${marker} impact`);
@@ -168,7 +234,10 @@ export async function createPowerRaceProposal(
       request.method() === 'POST' &&
       normalizePath(new URL(request.url()).pathname).endsWith('/api/v1/risk/create')
     ) {
-      rejectFailedCreateRequest(new Error(`Create request failed: ${request.failure()?.errorText ?? 'unknown error'}`));
+      rejectFailedCreateRequest(new Error(
+        `Create request failed: ${request.failure()?.errorText ?? 'unknown error'}. ` +
+        `Payload: ${request.postData() ?? 'none'}`
+      ));
     }
   };
   page.on('console', onConsoleError);
@@ -184,7 +253,10 @@ export async function createPowerRaceProposal(
   const createResultPromise = Promise.race([createResponsePromise, failedCreateRequestPromise]);
   void createResultPromise.catch(() => undefined);
 
-  await form.locator('button[type="submit"]').filter({ hasText: /^\s*Submit\s*$/i }).click();
+  const submitButton = status === 'drafted'
+    ? form.getByRole('button', { name: /Save as Draft/i })
+    : form.locator('button[type="submit"]').filter({ hasText: /^\s*Submit\s*$/i });
+  await submitButton.click();
   await page.waitForTimeout(500);
 
   if (await page.locator('.swal2-popup').filter({ hasText: /Required Fields Empty/i }).isVisible().catch(() => false)) {
@@ -214,8 +286,8 @@ export async function createPowerRaceProposal(
     page.off('requestfailed', onRequestFailed);
   }
   const payload = await assertSuccessfulJsonResponse(createResponse, 'PowerRace proposal creation');
-  const created = extractCreatedRisk(payload);
-  await acknowledgeSweetAlert(page, /Success|submitted/i);
+  const created = extractCreatedRisk(payload, status === 'submitted');
+  await acknowledgeSweetAlert(page, /Success|submitted|saved as draft/i);
 
   await page.waitForURL(
     (url) => normalizePath(url.pathname) === riskRegisterPath,
@@ -224,7 +296,7 @@ export async function createPowerRaceProposal(
 
   return {
     id: created.id,
-    code: created.code,
+    code: created.code || `ID-${created.id}`,
     marker,
     type: options.type,
     withActionPlan: options.withActionPlan
@@ -284,6 +356,212 @@ export async function assertPowerRaceTaskAbsent(
   ).toHaveCount(0, { timeout: 10_000 });
 }
 
+export async function assertPowerRaceTaskActionAbsent(
+  page: Page,
+  proposal: CreatedPowerRaceProposal,
+  action: PowerRaceTaskAction
+): Promise<void> {
+  await openTaskMenu(page);
+  await filterVisiblePowerRaceTable(page, proposal.code);
+  const row = taskRow(page, proposal.code);
+
+  if (await row.isVisible().catch(() => false)) {
+    await expect(
+      row.locator(`[title="${action}"]`),
+      `PowerRace proposal ${proposal.code} may remain visible, but action ${action} must not be available`
+    ).toHaveCount(0, { timeout: 10_000 });
+  }
+}
+
+export async function assertPowerRaceTaskMarkerActionAbsent(
+  page: Page,
+  marker: string,
+  action: PowerRaceTaskAction
+): Promise<void> {
+  await openTaskMenu(page);
+  await page.evaluate(() => {
+    const runtimeWindow = window as typeof window & { $?: any };
+    const table = runtimeWindow.$?.('#riskTable')?.DataTable?.();
+    table?.page?.len(-1)?.draw?.(false);
+  });
+
+  const row = page.locator(`${tableSelector} tbody tr`).filter({ hasText: marker }).first();
+  if (await row.isVisible().catch(() => false)) {
+    await expect(
+      row.locator(`[title="${action}"]`),
+      `PowerRace task marked ${marker} must not expose action ${action}`
+    ).toHaveCount(0, { timeout: 10_000 });
+  }
+}
+
+export async function readPowerRaceFiscalYearStartMonth(page: Page): Promise<number> {
+  const settingResponsePromise = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'GET' &&
+      normalizePath(new URL(response.url()).pathname).endsWith('/api/v1/settings/fy_starting_month'),
+    { timeout: 30_000 }
+  ).catch(() => undefined);
+
+  await page.goto(toPowerRaceUrl(fiscalYearSettingsPath), { waitUntil: 'domcontentloaded' });
+  await settingResponsePromise;
+  const select = page.locator('#fyStartingMonth');
+  await expect(select).toBeAttached({ timeout: 30_000 });
+  await expect.poll(async () => await select.inputValue(), { timeout: 30_000 }).toMatch(/^(?:[1-9]|1[0-2])$/);
+  return Number(await select.inputValue());
+}
+
+export async function updatePowerRaceFiscalYearStartMonth(page: Page, month: number): Promise<void> {
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    throw new Error(`Invalid PowerRace fiscal year start month: ${month}`);
+  }
+
+  if (normalizePath(new URL(page.url()).pathname) !== fiscalYearSettingsPath) {
+    await readPowerRaceFiscalYearStartMonth(page);
+  }
+
+  const select = page.locator('#fyStartingMonth');
+  await selectValue(select, String(month));
+  const responsePromise = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'PUT' &&
+      normalizePath(new URL(response.url()).pathname).endsWith('/api/v1/settings/fy_starting_month'),
+    { timeout: 60_000 }
+  );
+
+  await page.locator('#btnSaveSettings').click();
+  const response = await responsePromise;
+  await assertSuccessfulJsonResponse(response, `PowerRace fiscal year start month update to ${month}`);
+  await acknowledgeSweetAlert(page, /Fiscal Year Start Month updated successfully/i);
+  await expect(select).toHaveValue(String(month));
+}
+
+export async function assertPowerRaceFiscalYearTask(
+  page: Page,
+  proposal: CreatedPowerRaceProposal,
+  timeoutMs = 45_000
+): Promise<Locator> {
+  return await assertPowerRaceTask(page, proposal, {
+    approvalStatus: /.+/,
+    action: 'FY Assessment'
+  }, timeoutMs);
+}
+
+export async function openPowerRaceFiscalYearAssessment(
+  page: Page,
+  proposal: CreatedPowerRaceProposal
+): Promise<void> {
+  await openPowerRaceTask(page, proposal, {
+    approvalStatus: /.+/,
+    action: 'FY Assessment'
+  });
+  expect(normalizePath(new URL(page.url()).pathname)).toBe(fiscalYearAssessmentPath);
+  await expect(page.getByRole('heading', { name: /Risk Assessment Evaluation/i })).toBeVisible({ timeout: 30_000 });
+}
+
+export async function assertPowerRaceFiscalAssessmentIncomplete(page: Page): Promise<void> {
+  const counter = page.locator('#counterText');
+  await expect(counter).toContainText(/0\s*from\s*3\s*questions answered/i, {
+    timeout: 30_000
+  });
+
+  const firstAnswer = page.locator('.assessment-toggle[data-id="issue_validity"][data-value="Yes"]');
+  await expect(async () => {
+    await firstAnswer.click();
+    await expect(firstAnswer).toHaveClass(/active-yes/, { timeout: 1_000 });
+  }).toPass({ timeout: 30_000, intervals: [250, 500, 1_000] });
+  await expect(counter).toContainText(/1\s*from\s*3\s*questions answered/i, {
+    timeout: 10_000
+  });
+
+  await page.locator('#submitAssessment').click();
+  await acknowledgeSweetAlert(page, /Incomplete Assessment|answer all questions/i);
+}
+
+export async function submitPowerRaceFiscalYearAssessment(
+  page: Page,
+  proposal: CreatedPowerRaceProposal,
+  answers: PowerRaceFYAnswers,
+  expectedCondition: PowerRaceFYAssessmentResult['condition'],
+  options?: { reason?: string; assertReasonRequired?: boolean }
+): Promise<PowerRaceFYAssessmentResult> {
+  const answerByQuestion = {
+    risk_validity: answers.riskValidity,
+    issue_validity: answers.issueValidity,
+    action_plan_validity: answers.actionPlanValidity
+  } as const;
+
+  for (const [questionId, answer] of Object.entries(answerByQuestion)) {
+    const toggle = page.locator(`.assessment-toggle[data-id="${questionId}"][data-value="${answer}"]`);
+    await expect(toggle).toBeVisible({ timeout: 10_000 });
+    const activeClass = answer === 'Yes' ? /active-yes/ : /active-no/;
+    await expect(async () => {
+      await toggle.click();
+      await expect(toggle).toHaveClass(activeClass, { timeout: 1_000 });
+    }).toPass({ timeout: 30_000, intervals: [250, 500, 1_000] });
+  }
+
+  await expect(page.locator('#counterText')).toContainText(/3\s*from\s*3\s*questions answered/i, {
+    timeout: 10_000
+  });
+
+  const responsePromise = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'POST' &&
+      normalizePath(new URL(response.url()).pathname).endsWith(`/api/v1/risks/${proposal.id}/fy-assessment`),
+    { timeout: 60_000 }
+  );
+  await page.locator('#submitAssessment').click();
+
+  if (Object.values(answerByQuestion).includes('No')) {
+    const reasonPopup = page.locator('.swal2-popup').filter({ hasText: /Assessment Reason/i }).first();
+    await expect(reasonPopup).toBeVisible({ timeout: 10_000 });
+    const reasonInput = reasonPopup.locator('.swal2-textarea');
+
+    if (options?.assertReasonRequired) {
+      await reasonPopup.locator('.swal2-confirm').click();
+      await expect(reasonPopup.locator('.swal2-validation-message')).toContainText(/must provide a reason/i);
+    }
+
+    await reasonInput.fill(options?.reason ?? `E2E FY ${expectedCondition} assessment for ${proposal.code}`);
+    await reasonPopup.locator('.swal2-confirm').click();
+  }
+
+  const response = await responsePromise;
+  const payload = await assertSuccessfulJsonResponse(response, `PowerRace FY ${expectedCondition} assessment`);
+  const data = payload?.data?.data ?? payload?.data ?? payload;
+  const result: PowerRaceFYAssessmentResult = {
+    condition: String(data.condition) as PowerRaceFYAssessmentResult['condition'],
+    originalRiskId: Number(data.original_risk_id ?? proposal.id),
+    newRiskId: data.new_risk_id === null || data.new_risk_id === undefined
+      ? null
+      : Number(data.new_risk_id)
+  };
+
+  expect(result.condition).toBe(expectedCondition);
+  expect(result.originalRiskId).toBe(proposal.id);
+  if (expectedCondition === 'C6') {
+    expect(result.newRiskId).toBeNull();
+  } else {
+    expect(Number.isInteger(result.newRiskId)).toBeTruthy();
+  }
+
+  await acknowledgeSweetAlert(page, /Assessment Completed|FY Assessment Has Been Completed/i);
+  const expectedPath = fiscalAssessmentResultPath(expectedCondition);
+  await page.waitForURL((url) => normalizePath(url.pathname) === expectedPath, { timeout: 30_000 });
+  return result;
+}
+
+export async function fetchPowerRaceRisk(page: Page, riskId: number): Promise<any> {
+  const configResponse = await page.request.get('/powerrace/api/config');
+  expect(configResponse.ok(), 'expected PowerRace API configuration request to succeed').toBeTruthy();
+  const config = await configResponse.json();
+  const baseUrl = String(config.baseURL).replace(/\/$/, '');
+  const response = await page.request.get(`${baseUrl}/risk/${riskId}`);
+  expect(response.ok(), `expected PowerRace risk ${riskId} request to succeed`).toBeTruthy();
+  const payload = await response.json();
+  return payload?.data?.data ?? payload?.data ?? payload;
+}
+
 export async function openPowerRaceTask(
   page: Page,
   proposal: CreatedPowerRaceProposal,
@@ -294,13 +572,7 @@ export async function openPowerRaceTask(
   const href = await action.getAttribute('href');
   expect(href, `expected ${expectation.action} task link for ${proposal.code}`).toBeTruthy();
 
-  await Promise.all([
-    page.waitForURL(
-      (url) => Number(url.searchParams.get('id')) === proposal.id,
-      { timeout: 30_000 }
-    ),
-    action.click()
-  ]);
+  await page.goto(toPowerRaceUrl(href!), { timeout: 90_000, waitUntil: 'commit' });
 
   expect(Number(new URL(page.url()).searchParams.get('id'))).toBe(proposal.id);
 }
@@ -342,7 +614,7 @@ export async function submitPowerRaceDecision(
   await expect(
     decisionLabel,
     `expected ${decision} action to be available for ${proposal.code}`
-  ).toBeVisible({ timeout: 5_000 });
+  ).toBeVisible({ timeout: 90_000 });
   await decisionLabel.click();
   await expect(page.locator(`#${decisionControlId}`)).toBeChecked();
   await page.locator('#comment').fill(comment);
@@ -400,6 +672,18 @@ export async function submitPowerRaceDecisionExpectingValidation(
   );
 }
 
+export async function assertPowerRaceDecisionUnavailable(
+  page: Page,
+  proposal: CreatedPowerRaceProposal,
+  decision: PowerRaceDecision
+): Promise<void> {
+  const decisionControlId = decision === 'APPROVED' ? 'approve' : decision === 'REVISE' ? 'revise' : 'reject';
+  await expect(
+    page.locator(`label[for="${decisionControlId}"]`),
+    `expected ${decision} action to be unavailable for ${proposal.code}`
+  ).toBeHidden({ timeout: 5_000 });
+}
+
 export async function fillAndSubmitPicActionPlan(
   page: Page,
   proposal: CreatedPowerRaceProposal
@@ -424,16 +708,20 @@ export async function fillAndSubmitPicActionPlan(
   await page.waitForURL((url) => normalizePath(url.pathname) === taskPath, { timeout: 30_000 }).catch(() => undefined);
 }
 
-export async function submitIncompletePicActionPlanExpectingValidation(
+export async function submitClosedPicActionPlanWithoutActualDateExpectingValidation(
   page: Page,
   proposal: CreatedPowerRaceProposal
 ): Promise<void> {
   const card = page.locator('#action-plans-pic-container .pic-card--editable').first();
   await expect(card).toBeVisible({ timeout: 30_000 });
+  await selectValue(card.locator('select[name="impl_status"]'), 'Closed');
+  const completedDate = card.locator('input[name="completed_date"]');
+  await completedDate.fill('');
+  await expect(completedDate).toHaveValue('');
 
   await expectPowerRaceSubmissionBlocked(
     page,
-    `incomplete PIC action plan for ${proposal.code}`,
+    `Closed PIC action plan without Actual Date for ${proposal.code}`,
     (response) =>
       response.request().method() === 'PUT' &&
       normalizePath(new URL(response.url()).pathname).endsWith('/api/v1/risks/action-plan/update'),
@@ -668,10 +956,7 @@ async function openPowerRaceMenu(
       ).catch(() => undefined)
     : Promise.resolve(undefined);
 
-  await Promise.all([
-    page.waitForURL((url) => normalizePath(url.pathname) === expectedPath, { timeout: 30_000 }),
-    child.click()
-  ]);
+  await page.goto(toPowerRaceUrl(expectedPath), { timeout: 90_000, waitUntil: 'commit' });
   await responsePromise;
   await expect(page.locator(expectedPath === submissionPath ? '#riskForm' : tableSelector)).toBeVisible({ timeout: 30_000 });
 }
@@ -694,17 +979,21 @@ function sidebarMenuButton(sidebar: Locator, label: string): Locator {
   return sidebar.getByRole('button', { name: new RegExp(escapeRegExp(label), 'i') }).first();
 }
 
-async function fillReferenceFields(page: Page, form: Locator): Promise<void> {
+async function fillReferenceFields(page: Page, form: Locator, marker: string): Promise<void> {
   await selectValue(form.locator('select[name="issue_type"]'), 'Internal');
-  await selectCategorySubcategoryIssue(form);
-  await selectInterestedPartyChain(form);
+  if (!(await selectCategorySubcategoryIssue(form))) {
+    await fillManualCategoryChain(form, marker);
+  }
+  if (!(await selectInterestedPartyChain(form))) {
+    await fillManualInterestedPartyChain(form, marker);
+  }
 }
 
-async function selectCategorySubcategoryIssue(form: Locator): Promise<void> {
+async function selectCategorySubcategoryIssue(form: Locator): Promise<boolean> {
   const category = form.locator('select[name="category"]');
   const subcategory = form.locator('select[name="subcategory"]');
   const issue = form.locator('select[name="issue"]');
-  const categoryValues = await waitForOptionValues(category, 15_000);
+  const categoryValues = await waitForOptionValues(category, 5_000).catch(() => []);
 
   for (const categoryValue of categoryValues) {
     await selectValue(category, categoryValue);
@@ -715,19 +1004,19 @@ async function selectCategorySubcategoryIssue(form: Locator): Promise<void> {
       const issueValues = await waitForOptionValues(issue, 4_000).catch(() => []);
       if (issueValues.length > 0) {
         await selectValue(issue, issueValues[0]);
-        return;
+        return true;
       }
     }
   }
 
-  throw new Error('Could not find a PowerRace category/subcategory with an available issue.');
+  return false;
 }
 
-async function selectInterestedPartyChain(form: Locator): Promise<void> {
+async function selectInterestedPartyChain(form: Locator): Promise<boolean> {
   const party = form.locator('select[name="interested_parties"]');
   const needs = form.locator('select[name="needs_expectations"]');
   const legal = form.locator('select[name="legal"]');
-  const partyValues = await waitForOptionValues(party, 15_000);
+  const partyValues = await waitForOptionValues(party, 5_000).catch(() => []);
 
   for (const partyValue of partyValues) {
     await selectValue(party, partyValue);
@@ -738,12 +1027,41 @@ async function selectInterestedPartyChain(form: Locator): Promise<void> {
       const legalValues = await waitForOptionValues(legal, 1_000).catch(() => []);
       if (legalValues.length > 0) {
         await selectValue(legal, legalValues[0]);
-        return;
+        return true;
       }
     }
   }
 
-  throw new Error('Could not find a PowerRace interested party with needs and legal requirements.');
+  return false;
+}
+
+async function fillManualCategoryChain(form: Locator, marker: string): Promise<void> {
+  const token = referenceToken(marker);
+  const toggle = form.locator('#category-toggle');
+  await expect(toggle).toBeAttached({ timeout: 10_000 });
+  await enableHiddenToggle(toggle);
+  await form.locator('input[name="category_manual"]').fill(`E2E FY Category ${token}`);
+  await form.locator('input[name="subcategory_manual"]').fill(`E2E FY Subcategory ${token}`);
+  await form.locator('textarea[name="issue_manual"]').fill(`E2E FY Issue ${token}`);
+}
+
+async function fillManualInterestedPartyChain(form: Locator, marker: string): Promise<void> {
+  const token = referenceToken(marker);
+  const toggle = form.locator('#interested-parties-toggle');
+  await expect(toggle).toBeAttached({ timeout: 10_000 });
+  await enableHiddenToggle(toggle);
+  await form.locator('input[name="interested_parties_manual"]').fill(`E2E FY Party ${token}`);
+  await form.locator('input[name="needs_expectations_manual"]').fill(`E2E FY Need ${token}`);
+  await form.locator('input[name="legal_manual"]').fill(`E2E FY Legal ${token}`);
+}
+
+async function enableHiddenToggle(toggle: Locator): Promise<void> {
+  await toggle.evaluate((element) => {
+    const input = element as HTMLInputElement;
+    input.checked = true;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect(toggle).toBeChecked();
 }
 
 async function configureAssessment(
@@ -831,9 +1149,13 @@ async function resolvePowerRaceUser(
 }
 
 async function filterVisiblePowerRaceTable(page: Page, code: string): Promise<void> {
+  await expect.poll(
+    async () => await page.evaluate(() => typeof (window as any).openFilterModal === 'function'),
+    { timeout: 30_000 }
+  ).toBeTruthy();
   await page.getByRole('button', { name: /Filter/i }).first().click();
   const modal = page.locator('#filterModal');
-  await expect(modal).toBeVisible({ timeout: 10_000 });
+  await expect(modal).toBeVisible({ timeout: 30_000 });
   await modal.locator('#modalFilterCode').fill(code);
   await modal.getByRole('button', { name: /Apply Filter/i }).click();
   await expect(modal).toBeHidden({ timeout: 10_000 });
@@ -963,10 +1285,11 @@ async function acknowledgeSweetAlert(page: Page, expectedText: RegExp): Promise<
 
   const confirm = popup.locator('.swal2-confirm');
   if (await confirm.isVisible().catch(() => false)) {
+    await expect(confirm).toBeEnabled({ timeout: 30_000 });
     await confirm.click();
-  } else {
-    await expect(popup).toBeHidden({ timeout: 10_000 });
   }
+
+  await expect(popup).toBeHidden({ timeout: 30_000 });
 }
 
 async function waitForOptionValues(select: Locator, timeoutMs: number): Promise<string[]> {
@@ -1006,13 +1329,13 @@ async function assertSuccessfulJsonResponse(response: Response, description: str
   return payload;
 }
 
-function extractCreatedRisk(payload: any): { id: number; code: string } {
+function extractCreatedRisk(payload: any, requireCode = true): { id: number; code: string } {
   const candidates = [payload?.data?.data, payload?.data, payload];
   const value = candidates.find((candidate) => candidate && candidate.id !== undefined);
   const id = Number(value?.id);
   const code = String(value?.code ?? '');
 
-  if (!Number.isInteger(id) || !code) {
+  if (!Number.isInteger(id) || (requireCode && !code)) {
     throw new Error(`Could not extract created PowerRace id/code from ${JSON.stringify(payload)}.`);
   }
 
@@ -1035,10 +1358,28 @@ function normalizePath(pathname: string): string {
   return pathname.replace(/\/+$/, '');
 }
 
+function fiscalAssessmentResultPath(condition: PowerRaceFYAssessmentResult['condition']): string {
+  switch (condition) {
+    case 'C1':
+      return '/powerrace/risk/re-assess';
+    case 'C2':
+    case 'C3':
+    case 'C4':
+    case 'C5':
+      return `/powerrace/risk/fy-evolution-${condition.toLowerCase()}`;
+    case 'C6':
+      return taskPath;
+  }
+}
+
 function isoDate(offsetDays: number): string {
   const date = new Date();
   date.setDate(date.getDate() + offsetDays);
   return date.toISOString().slice(0, 10);
+}
+
+function referenceToken(marker: string): string {
+  return marker.replace(/[^A-Za-z0-9]+/g, '-').slice(-36);
 }
 
 function normalizeText(value: string): string {

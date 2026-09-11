@@ -6,8 +6,10 @@ import {
   PowerRaceTaskExpectation,
   assertPowerRaceApprovalHistory,
   assertPowerRaceApprovalHistoryOccurrences,
+  assertPowerRaceDecisionUnavailable,
   assertPowerRaceRepository,
   assertPowerRaceTask,
+  assertPowerRaceTaskActionAbsent,
   assertPowerRaceTaskAbsent,
   clearDicTargetDate,
   createPowerRaceProposal,
@@ -17,7 +19,7 @@ import {
   openPowerRaceRepositoryProposal,
   openPowerRaceTask,
   resubmitPowerRaceRevision,
-  submitIncompletePicActionPlanExpectingValidation,
+  submitClosedPicActionPlanWithoutActualDateExpectingValidation,
   submitPowerRaceDecision,
   submitPowerRaceDecisionExpectingValidation
 } from './helpers';
@@ -68,24 +70,20 @@ const flow1ParallelBranches: PowerRaceParallelActionPlanBranch[] = [
   }
 ];
 
-test('Flow 1 Risk Owner rejection stops the proposal before DIC and GM approval', async ({ page }) => {
+test('Flow 1 Risk Owner cannot reject and the proposal remains in the owner queue', async ({ page }) => {
   const proposal = await createAsRiskCreator(page, 'risk', false);
 
   await loginPowerRace(page, 'risk_owner');
   await openPowerRaceTask(page, proposal, riskOwnerTask);
-  await submitPowerRaceDecision(page, proposal, 'REJECT', 'E2E Flow 1 Risk Owner rejects the proposal');
+  await assertPowerRaceDecisionUnavailable(page, proposal, 'REJECT');
 
-  await loginPowerRace(page, 'dic_manager');
-  await assertPowerRaceTaskAbsent(page, proposal);
+  await loginPowerRace(page, 'risk_owner');
+  await assertPowerRaceTask(page, proposal, riskOwnerTask);
   await loginPowerRace(page, 'gm_hrga');
   await assertPowerRaceTaskAbsent(page, proposal);
 
   await loginPowerRace(page, 'risk_creator');
-  await openPowerRaceRepositoryProposal(page, proposal, /Rejected/i);
-  await assertPowerRaceApprovalHistory(page, [
-    /Proposal Rejected.*Risk Owner/i,
-    /Submitted to Manager.*Risk Creator/i
-  ]);
+  await assertPowerRaceRepository(page, proposal, /Waiting.*Risk Owner/i);
 });
 
 test('Flow 1 DIC Manager cannot approve an action-plan assignment without a target date', async ({ page }) => {
@@ -106,7 +104,7 @@ test('Flow 1 DIC Manager cannot approve an action-plan assignment without a targ
   await assertPowerRaceTask(page, proposal, dicManagerTask);
 });
 
-test('Flow 1 PIC cannot submit an incomplete action plan', async ({ page }) => {
+test('Flow 1 PIC cannot submit a Closed action plan without Actual Date', async ({ page }) => {
   const proposal = await createAsRiskCreator(page, 'opportunity', true);
   await approveTask(page, 'risk_owner', proposal, riskOwnerTask, 'E2E Risk Owner approval before incomplete PIC submission');
 
@@ -117,7 +115,7 @@ test('Flow 1 PIC cannot submit an incomplete action plan', async ({ page }) => {
 
   await loginPowerRace(page, 'pic');
   await openPowerRaceTask(page, proposal, picTask);
-  await submitIncompletePicActionPlanExpectingValidation(page, proposal);
+  await submitClosedPicActionPlanWithoutActualDateExpectingValidation(page, proposal);
 
   await loginPowerRace(page, 'pic');
   await assertPowerRaceTask(page, proposal, picTask);
@@ -125,23 +123,20 @@ test('Flow 1 PIC cannot submit an incomplete action plan', async ({ page }) => {
   await assertPowerRaceTaskAbsent(page, proposal);
 });
 
-test('Flow 1 GM rejection is terminal and does not create a Station Manager task', async ({ page }) => {
+test('Flow 1 GM cannot reject and the proposal remains in the GM queue', async ({ page }) => {
   const proposal = await createAsRiskCreator(page, 'risk', false);
-  await approveTask(page, 'risk_owner', proposal, riskOwnerTask, 'E2E Risk Owner approval before GM rejection');
+  await approveTask(page, 'risk_owner', proposal, riskOwnerTask, 'E2E Risk Owner approval before checking GM decisions');
 
   await loginPowerRace(page, 'gm_hrga');
   await openPowerRaceTask(page, proposal, gmTask);
-  await submitPowerRaceDecision(page, proposal, 'REJECT', 'E2E GM HRGA rejects the proposal');
+  await assertPowerRaceDecisionUnavailable(page, proposal, 'REJECT');
 
   await loginPowerRace(page, 'station_manager');
   await assertPowerRaceTaskAbsent(page, proposal);
+  await loginPowerRace(page, 'gm_hrga');
+  await assertPowerRaceTask(page, proposal, gmTask);
   await loginPowerRace(page, 'risk_creator');
-  await openPowerRaceRepositoryProposal(page, proposal, /Rejected/i);
-  await assertPowerRaceApprovalHistory(page, [
-    /Proposal Rejected.*GM(?: of HRGA & CSR)?/i,
-    /Proposal Approved.*Risk Owner/i,
-    /Submitted to Manager.*Risk Creator/i
-  ]);
+  await assertPowerRaceRepository(page, proposal, /Waiting Approval GM/i);
 });
 
 test('Flow 1 Station Manager revision resumes at Station Manager without repeating GM approval', async ({ page }) => {
@@ -222,7 +217,7 @@ test('Flow 1 parallel revision reopens only the DIC branch that requested revisi
   await assertPowerRaceApprovalHistoryOccurrences(page, /Proposal Approved.*GM/i, 0);
 
   await loginPowerRace(page, approvedBranch.picKey);
-  await assertPowerRaceTaskAbsent(page, proposal);
+  await assertPowerRaceTaskActionAbsent(page, proposal, 'Fill');
 });
 
 async function createAsRiskCreator(
