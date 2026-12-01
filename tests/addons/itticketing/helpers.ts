@@ -87,14 +87,17 @@ export function collectPageErrors(page: Page): { errors: string[]; assertNone():
 
 export async function loginItTicketing(page: Page, key: ItTicketingCredentialKey): Promise<void> {
   const credential = getItTicketingCredential(key);
+  if (key === 'technician' || key === 'technician_2') {
+    await loginAs(page, credential, '/itticketing/request');
+    await openRequestPage(page);
+    return;
+  }
   await loginAs(page, credential, '/itticketing/');
   await gotoWithRetries(page, '/itticketing/');
 
   const expectedRoot = {
     admin: '#adminpage',
-    member: '#memberpage',
-    technician: '#technicianpage',
-    technician_2: '#technicianpage'
+    member: '#memberpage'
   }[key];
   await expect(page.locator(expectedRoot), `${credential.username} should render the ${credential.role} dashboard`).toBeVisible({
     timeout: 30_000
@@ -122,7 +125,7 @@ export async function assertRoleAccess(page: Page, key: ItTicketingCredentialKey
   await expect(page.getByRole('button', { name: /Create Problem Ticket/i })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Create Request Ticket/i })).toHaveCount(0);
   await gotoWithRetries(page, '/itticketing/settings');
-  await expect(page.locator('#technicianpage')).toBeVisible({ timeout: 30_000 });
+  await expect(page).toHaveURL(/\/itticketing\/?(?:[?#].*)?$/);
 }
 
 export async function assertProblemDescriptionRequired(page: Page): Promise<void> {
@@ -478,7 +481,7 @@ export async function probeNotification(
     const button = page.locator('#notif-btn');
     const dropdown = page.locator('#notif-dropdown');
     await expect(button, `${expectation.description}: notification bell should exist`).toBeVisible({ timeout: 15_000 });
-    if (!(await dropdown.isVisible().catch(() => false))) await button.click({ force: true });
+    if (!(await dropdown.isVisible().catch(() => false))) await button.click({ force: true, timeout: 15_000 });
 
     const item = page.locator(
       `[data-app-notification-detail-item][data-app-path="itticketing"][data-notification-id="${notification.id}"]`
@@ -490,11 +493,17 @@ export async function probeNotification(
     const targetUrl = notification.url;
     expect(targetUrl, `${expectation.description}: notification should contain a target URL`).toBeTruthy();
     const main = item.locator('.notification-flat-main').first();
-    await (await main.isVisible().catch(() => false) ? main : item).click();
-    await page.waitForURL((url) =>
-      url.pathname.startsWith('/itticketing/') &&
-      normalizeTicketIdentifier(url.searchParams.get('id')) === normalizeTicketIdentifier(expectation.ticketId),
-    { timeout: 30_000 });
+    await (await main.isVisible().catch(() => false) ? main : item).click({ timeout: 15_000 });
+    await page.waitForURL((url) => {
+      const urlTicketId =
+        url.searchParams.get('id') ??
+        url.searchParams.get('assign') ??
+        url.searchParams.get('edit');
+      return (
+        url.pathname.startsWith('/itticketing/') &&
+        normalizeTicketIdentifier(urlTicketId) === normalizeTicketIdentifier(expectation.ticketId)
+      );
+    }, { timeout: 30_000 });
 
     if (!notification.is_need_action) {
       await expect.poll(async () => {
@@ -518,8 +527,9 @@ export async function dismissSweetAlert(page: Page): Promise<void> {
   } else {
     await page.keyboard.press('Escape');
   }
+  await popup.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => undefined);
   if (await popup.isVisible().catch(() => false)) {
-    await popup.evaluate(() => {
+    await page.evaluate(() => {
       const sweetAlert = (window as typeof window & { Swal?: { close(): void } }).Swal;
       sweetAlert?.close();
     });
@@ -590,7 +600,7 @@ async function waitForNotification(
 }
 
 async function getUnreadNotifications(page: Page): Promise<ItTicketingNotification[]> {
-  const response = await page.request.get('/notifications/apps/itticketing?limit=100');
+  const response = await page.request.get('/notifications/apps/itticketing?limit=100', { timeout: 15_000 });
   const responseText = await response.text();
   expect(response.ok(), `IT Ticketing notification API failed with HTTP ${response.status()}: ${responseText}`).toBeTruthy();
   const payload = JSON.parse(responseText);
@@ -618,14 +628,19 @@ function normalizeTicketIdentifier(value: string | number | null | undefined): s
 
 export async function findTicketingUser(page: Page, username: string): Promise<TicketingUser> {
   const response = await page.request.get(
-    `${apiPrefix}/users-main/ticketing-access?permissions=technician&q=${encodeURIComponent(username)}`
+    `${apiPrefix}/users-main/ticketing-access?permissions=technician`
   );
   expect(response.ok(), `technician lookup for ${username} failed with HTTP ${response.status()}`).toBeTruthy();
   const payload = await response.json();
   const users = (payload?.data?.users ?? []) as TicketingUser[];
-  const match = users.find((user) => user.username?.toLowerCase() === username.toLowerCase());
-  expect(match, `technician ${username} was not found: ${JSON.stringify(users)}`).toBeTruthy();
-  return match!;
+  const login = username.trim().toLowerCase();
+  const exactUser = users.find((user) => user.username?.trim().toLowerCase() === login);
+  if (exactUser) return exactUser;
+
+  const displayName = login.replace(/\./g, ' ');
+  const matches = users.filter((user) => user.name?.trim().toLowerCase() === displayName);
+  expect(matches, `expected one technician named "${displayName}" in the assignment dropdown`).toHaveLength(1);
+  return matches[0];
 }
 
 async function selectNative(locator: Locator, value: string): Promise<void> {

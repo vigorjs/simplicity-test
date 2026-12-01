@@ -1,9 +1,10 @@
+import { switchPmsActor } from './fixtures';
 import { expect, Locator, Page } from '@playwright/test';
 import {
   assertGlobalAppNotificationVisible,
   openGlobalAppNotification
 } from '../../shared/app-notifications';
-import { loginAs } from '../../shared/auth';
+import { loginAs, safeGoto } from '../../shared/auth';
 import { getPmsCredential } from '../../shared/credentials';
 
 export type PmsCredentialKey =
@@ -40,17 +41,38 @@ export type PmsNotification = {
 export type CreatedProposal = {
   id: number;
   title: string;
+  phase: 'Budgetary' | 'Implementation';
 };
 
 export type NotificationMatcher = {
   proposalId: number;
   proposal41Id?: number;
   hasProposal41Id?: boolean;
+  ignoredProposal41Ids?: number[];
   action?: string;
   isRead?: boolean;
   titleIncludes?: string | RegExp;
   messageIncludes?: string | RegExp;
+  titleExcludes?: string | RegExp;
+  messageExcludes?: string | RegExp;
 };
+
+export function handleCommittedActionNavigation(
+  navigation: Promise<unknown>,
+  actionName: string
+): Promise<void> {
+  return navigation.then(() => undefined).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('ERR_TOO_MANY_RETRIES') || message.includes('Timeout') || message.includes('Target closed')) {
+      console.warn(
+        `[PMS E2E] Browser navigation ignored (${message.slice(0, 80)}) after ${actionName}; ` +
+        'the successful POST and the next workflow assertions will verify the committed action.'
+      );
+      return;
+    }
+    throw error;
+  });
+}
 
 export const pmsApprovalRequiredTitlePattern =
   /(?:Request For Approval|Approval required|Proposal Pending Review|Pending Review)/i;
@@ -59,7 +81,7 @@ export const pmsLeaderAssignmentTitlePattern =
 export const pmsForm41AssignmentTitlePattern =
   /(?:Form 41 Action Required|Form 41 Assignment|Form 41 task assignment)/i;
 export const pmsForm41ReviewRequiredTitlePattern =
-  /(?:Form 41 review required|Form 41 Pending Review)/i;
+  /(?:Form 41 Request For Approval|Form 41 review required|Form 41 Pending Review)/i;
 export const pmsForm41RevisionRequiredTitlePattern =
   /(?:Form 41 revision required|Revision Required)/i;
 export const pmsProposalRejectedTitlePattern =
@@ -71,44 +93,53 @@ type PlaywrightResponse = import('@playwright/test').Response | import('@playwri
 
 const defaultBaseUrl = 'https://localhost:5333';
 const pmsPath = '/pms/';
+const recordedApprovals = new WeakMap<Page, Map<number, { actor: string; comment: string }[]>>();
+
+async function assertRecordedApprovalHistory(page: Page, proposalId: number | null): Promise<void> {
+  if (!proposalId) return;
+  // Form41 work pages expose per-item history; staff editors have no Form40 accordion.
+  if (normalizePath(new URL(page.url()).pathname) === '/pms/proposal') return;
+  const events = recordedApprovals.get(page)?.get(proposalId) ?? [];
+  if (!events.length) return;
+  const content = page.locator('#approval-history-content');
+  await expect(content).toBeAttached();
+  if (!(await content.isVisible())) await page.locator('[aria-controls="approval-history-content"]').click();
+  for (const event of events) {
+    await expect(content).toContainText(event.actor);
+    await expect(content).toContainText(event.comment);
+  }
+}
+
 
 export async function loginPms(page: Page, key: PmsCredentialKey): Promise<void> {
+  await switchPmsActor(page, key);
   const credential = getPmsCredential(key);
-  let lastError: unknown;
-  let lastPmsTargetUrl = '';
-
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await loginAs(page, credential, pmsPath);
     try {
-      lastError = undefined;
-      await page.evaluate(() => window.stop()).catch(() => undefined);
-      await page.context().clearCookies();
-      await loginAs(page, credential);
-      lastPmsTargetUrl = toPmsUrl(pmsPath);
-      await page.goto(lastPmsTargetUrl, { waitUntil: 'domcontentloaded' }).catch(async (error) => {
-        lastError = error;
-        await restoreConfiguredOrigin(page).catch(() => undefined);
-      });
-
-      if (await waitForPmsTable(page, 15_000)) {
-        return;
-      }
+      await waitForPmsTable(page, 30_000);
+      return;
     } catch (error) {
-      lastError = error;
-      if (page.isClosed()) {
-        throw error;
+      // A rejected list request requires reauthentication even if a late page
+      // response has restored an old cookie before the session check runs.
+      if (attempt === 1) throw error;
+      if (error instanceof Error && /PMS proposal list request failed: HTTP 401/.test(error.message)) {
+        continue;
       }
-      await page.waitForTimeout(500);
+      const sessionResponse = await page.request.get(toPmsUrl('/session-mgmt/check'));
+      if (sessionResponse.status() !== 401) throw error;
     }
   }
+}
 
-  if (lastError) {
-    throw lastError;
+export async function isPmsSessionActive(page: Page): Promise<boolean> {
+  const response = await page.request.get(toPmsUrl('/session-mgmt/check'));
+  if (response.status() !== 200) {
+    return false;
   }
 
-  const finalBodyText = await page.locator('body').innerText({ timeout: 5_000 }).catch(() => '');
-  throw new Error(
-    `PMS list did not load for ${key}. targetUrl=${lastPmsTargetUrl} finalUrl=${page.url()} lastError=${String(lastError)} body=${finalBodyText.slice(0, 300)}`
-  );
+  const payload = await response.json().catch(() => undefined) as { status?: string } | undefined;
+  return payload?.status === 'active';
 }
 
 export async function createBudgetaryProposal(
@@ -126,7 +157,8 @@ export async function createBudgetaryProposal(
 
   return {
     id: await getProposalIdFromPmsList(page, proposalTitle),
-    title: proposalTitle
+    title: proposalTitle,
+    phase: 'Budgetary'
   };
 }
 
@@ -145,7 +177,8 @@ export async function createImplementationProposal(
 
   return {
     id: await getProposalIdFromPmsList(page, proposalTitle),
-    title: proposalTitle
+    title: proposalTitle,
+    phase: 'Implementation'
   };
 }
 
@@ -178,13 +211,13 @@ export async function assertProposalVisibleInPmsList(page: Page, proposalTitle: 
 
   const response = await responsePromise;
   expect(response.ok(), 'expected PMS proposal_data filter request to succeed').toBeTruthy();
-  await expect(page.locator('#pmsTable tbody')).toContainText(proposalTitle, { timeout: 30_000 });
+  await expect(page.locator('#pmsTable > tbody')).toContainText(proposalTitle, { timeout: 30_000 });
 }
 
 export async function getProposalIdFromPmsList(page: Page, proposalTitle: string): Promise<number> {
   await assertProposalVisibleInPmsList(page, proposalTitle);
 
-  const row = page.locator('#pmsTable tbody tr').filter({ hasText: proposalTitle }).first();
+  const row = page.locator('#pmsTable > tbody > tr').filter({ hasText: proposalTitle }).first();
   await expect(row).toBeVisible({ timeout: 30_000 });
 
   const hrefs = await row.locator('a[href]').evaluateAll((anchors) =>
@@ -208,7 +241,7 @@ export async function assertPmsNotification(
   let lastNotifications: PmsNotification[] = [];
 
   while (Date.now() < deadline) {
-    lastNotifications = await getPmsNotifications(page);
+    lastNotifications = await getPmsNotifications(page, matcher);
     const match = lastNotifications.find((notification) => notificationMatches(notification, matcher));
 
     if (match) {
@@ -234,7 +267,7 @@ export async function findPmsNotification(
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
-    const notifications = await getPmsNotifications(page);
+    const notifications = await getPmsNotifications(page, matcher);
     const match = notifications.find((notification) =>
       !ignoredIds.includes(notification.id) && notificationMatches(notification, matcher)
     );
@@ -252,27 +285,54 @@ export async function findPmsNotification(
 
 export async function openPmsNotification(page: Page, notification: PmsNotification): Promise<void> {
   const targetUrl = notification.url || '/pms';
-  let lastError: unknown;
+
+  await ensurePmsList(page);
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      await ensurePmsList(page);
       await openGlobalAppNotification(page, 'pms', notification);
+      // waitForURL also checks a navigation that has already committed. Start
+      // its timeout after bell lookup, which may itself need a server refresh.
       await page.waitForURL(
-        (url) => notificationTargetMatches(url, targetUrl),
-        { timeout: 60_000, waitUntil: 'domcontentloaded' }
+        url => notificationTargetMatches(url, targetUrl),
+        { timeout: 30_000, waitUntil: 'domcontentloaded' }
       );
-      await waitForNotificationTargetReady(page, targetUrl);
-      assertNotificationOpenedExpectedProposal(page, notification);
-      return;
     } catch (error) {
-      lastError = error;
-      await page.goto('about:blank', { waitUntil: 'domcontentloaded' }).catch(() => undefined);
-      await page.waitForTimeout(500);
+      const msg = error instanceof Error ? error.message : String(error);
+      const isRetryable =
+        msg.includes('ERR_TOO_MANY_RETRIES') ||
+        msg.includes('Timeout') ||
+        msg.includes('net::ERR_') ||
+        (await isBrowserNetworkErrorPage(page));
+
+      if (attempt < 3 && isRetryable) {
+        console.warn(`[PMS E2E] Retry openPmsNotification ${notification.id} (attempt ${attempt}/3): ${msg.slice(0, 80)}`);
+        await page.evaluate(() => window.stop()).catch(() => undefined);
+        await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 5_000 }).catch(() => undefined);
+        await page.waitForTimeout(attempt * 1_000);
+        await ensurePmsList(page);
+        continue;
+      }
+      throw error;
     }
+
+    if (await isBrowserNetworkErrorPage(page)) {
+      if (attempt < 3) {
+        console.warn(`[PMS E2E] Landed on browser error page after clicking notification ${notification.id} (attempt ${attempt}/3), retrying...`);
+        await page.evaluate(() => window.stop()).catch(() => undefined);
+        await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 5_000 }).catch(() => undefined);
+        await page.waitForTimeout(attempt * 1_000);
+        await ensurePmsList(page);
+        continue;
+      }
+    }
+
+    break;
   }
 
-  throw lastError;
+  await waitForNotificationTargetReady(page, targetUrl);
+  assertNotificationOpenedExpectedProposal(page, notification);
+  await assertRecordedApprovalHistory(page, notification.proposal_id);
 }
 
 export async function submitApprovalAction(
@@ -289,6 +349,7 @@ export async function submitApprovalAction(
   });
   await page.locator('#comment').last().fill(comment);
 
+  const actor = (await page.locator('a[href="/profile"]').first().innerText()).trim();
   const currentPath = normalizePath(new URL(page.url()).pathname);
   const submitResponsePromise = waitForPostToPath(page, currentPath, 60_000).catch(() => undefined);
 
@@ -308,7 +369,14 @@ export async function submitApprovalAction(
   }
 
   expectSuccessfulResponse(response, 'approval decision');
-  await settleRedirect(page);
+  if (!/approval-(station-manager|general-manager|deputy-station-manager)/.test(currentPath)) {
+    const id = Number(currentPath.match(/(\d+)\/?$/)?.[1]);
+    expect(id).toBeGreaterThan(0);
+    const proposals = recordedApprovals.get(page) ?? new Map();
+    proposals.set(id, [...(proposals.get(id) ?? []), { actor, comment }]);
+    recordedApprovals.set(page, proposals);
+  }
+  await handleCommittedActionNavigation(settleRedirect(page), 'approval decision');
 }
 
 export async function resubmitProposal(
@@ -341,7 +409,7 @@ export async function resubmitProposal(
     form.submit();
   });
   await expectSuccessfulPost(submitResponsePromise, 'proposal resubmit');
-  await settleRedirect(page);
+  await handleCommittedActionNavigation(settleRedirect(page), 'proposal resubmit');
 }
 
 export async function assignEngineeringLeader(page: Page): Promise<string> {
@@ -379,25 +447,29 @@ export async function assignEngineeringLeader(page: Page): Promise<string> {
   }
 
   expectSuccessfulResponse(response, 'engineering leader assignment');
-  await settleRedirect(page);
 
   return assignedLeader;
 }
 
 export async function assignEngineeringStaffForForm41(page: Page): Promise<string> {
   await expect(page.locator('#checklistForm')).toBeVisible({ timeout: 30_000 });
-  await page.locator('#checklistForm input[name="current_approval"]').evaluateAll((elements) => {
-    for (const element of elements) {
-      (element as HTMLInputElement).value = 'Assignment to Engineering Leader';
-    }
-  });
 
   const staffSelect = page.locator('select.resp-team-eng:not([name])').first();
   await expect(staffSelect).toBeAttached({ timeout: 30_000 });
+  await staffSelect.scrollIntoViewIfNeeded().catch(() => undefined);
 
   const option = await chooseOption(staffSelect, /eng\.?\s*staff/i);
-  await staffSelect.selectOption(option.value, { force: true });
-  await staffSelect.dispatchEvent('change');
+  await staffSelect.selectOption(option.value, { force: true }).catch(() => undefined);
+  await staffSelect.evaluate((element, value) => {
+    const sel = element as HTMLSelectElement;
+    sel.value = value;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    sel.dispatchEvent(new Event('input', { bubbles: true }));
+    const $ = (window as any).$;
+    if ($) {
+      $(sel).val(value).trigger('change');
+    }
+  }, option.value);
   await page.locator('input.resp-team-eng').evaluateAll((inputs, value) => {
     for (const input of inputs) {
       const htmlInput = input as HTMLInputElement;
@@ -406,6 +478,17 @@ export async function assignEngineeringStaffForForm41(page: Page): Promise<strin
       htmlInput.dispatchEvent(new Event('change', { bubbles: true }));
     }
   }, option.value);
+
+  const othersSelects = page.locator('select.resp-team-others');
+  for (const select of await othersSelects.all()) {
+    const leader = await chooseOption(select, /Applicant.*Department Leader/i);
+    if (await select.isVisible().catch(() => false)) {
+      await select.scrollIntoViewIfNeeded();
+      await select.selectOption(leader.value);
+    } else {
+      await select.selectOption(leader.value, { force: true });
+    }
+  }
 
   const submitResponsePromise = page.waitForResponse(
     (response) =>
@@ -602,11 +685,11 @@ async function submitProposal(page: Page): Promise<void> {
 }
 
 async function ensurePmsList(page: Page): Promise<void> {
-  if (normalizePath(new URL(page.url()).pathname) !== '/pms') {
-    await page.goto(toPmsUrl(pmsPath), { waitUntil: 'domcontentloaded' });
+  if (normalizePath(new URL(page.url()).pathname) !== '/pms' || await isBrowserNetworkErrorPage(page)) {
+    await safeGoto(page, toPmsUrl(pmsPath), { waitUntil: 'domcontentloaded' });
   }
 
-  await expect(page.locator('#pmsTable')).toBeVisible({ timeout: 30_000 });
+  await waitForPmsTable(page, 30_000);
 }
 
 async function openCreateProposalPage(page: Page): Promise<void> {
@@ -636,24 +719,82 @@ async function waitForCreateProposalForm(page: Page): Promise<void> {
   await expect(titleInput).toBeVisible({ timeout: 30_000 });
 }
 
-async function waitForPmsTable(page: Page, timeoutMs: number): Promise<boolean> {
-  return expect(page.locator('#pmsTable'))
-    .toBeVisible({ timeout: timeoutMs })
-    .then(() => true)
-    .catch(() => false);
+export async function waitForPmsTable(page: Page, timeoutMs: number): Promise<boolean> {
+  const table = page.locator('#pmsTable');
+  await expect(table).toBeVisible({ timeout: timeoutMs });
+
+  // Some app versions (e.g. main branch) use a data-load-state attribute on #pmsTable
+  // to signal when the AJAX load has finished ('ready' | 'error').
+  // Other versions (e.g. staging) rely solely on DataTables' built-in processing indicator
+  // and never set data-load-state — so we detect which mode is active first.
+  await page.waitForFunction(
+    () => {
+      const element = document.querySelector('#pmsTable');
+      if (!element) return false;
+
+      // If the attribute exists, wait for it to reach a terminal state.
+      if (element.hasAttribute('data-load-state')) {
+        return ['ready', 'error'].includes(element.getAttribute('data-load-state') ?? '');
+      }
+
+      // Legacy pages must have rendered a result as well as stopped processing.
+      // A missing spinner alone also matches a table that has not loaded at all.
+      const processing = document.getElementById('pmsTable_processing');
+      const row = element.querySelector('tbody tr');
+      return !!row && (!processing || getComputedStyle(processing).display === 'none');
+    },
+    undefined,
+    { timeout: timeoutMs }
+  );
+
+  const loadState = await table.getAttribute('data-load-state');
+  if (loadState === 'error') {
+    const loadError = await table.getAttribute('data-load-error');
+    throw new Error(`PMS proposal list request failed: ${loadError || 'unknown DataTables error'}`);
+  }
+
+  await expect(page.locator('#pmsTable_processing')).toBeHidden({ timeout: timeoutMs });
+
+  // Wait for the table data to actually load (AJAX rows or empty-state indicator)
+  await expect(table.locator('tbody tr').first()).toBeVisible({ timeout: timeoutMs });
+
+  return true;
 }
 
-async function getPmsNotifications(page: Page): Promise<PmsNotification[]> {
-  const response = await page.request.get('/pms/notifications?limit=20');
-  expect(response.ok(), 'expected PMS notifications request to succeed').toBeTruthy();
-  const payload = await response.json();
-
-  return payload.notifications ?? [];
+async function getPmsNotifications(page: Page, matcher: NotificationMatcher): Promise<PmsNotification[]> {
+  const notifications: PmsNotification[] = [];
+  // The bell shows unread tasks, but this API also includes read/history entries.
+  // A task can be outside the first page, so search until it is found or exhausted.
+  for (let pageNumber = 1; ; pageNumber++) {
+    const response = await page.request.get(`/pms/notifications?page=${pageNumber}&per_page=100`, { maxRetries: 2 });
+    expect(response.ok(), 'expected PMS notifications request to succeed').toBeTruthy();
+    const payload = await response.json();
+    expect(Array.isArray(payload.notifications), 'expected PMS notifications array').toBe(true);
+    const entries = payload.notifications as PmsNotification[];
+    notifications.push(...entries);
+    if (entries.some(notification => notificationMatches(notification, matcher)) || !payload.pagination?.has_next) {
+      return notifications;
+    }
+  }
 }
 
 async function waitForNotificationTargetReady(page: Page, targetUrl: string): Promise<void> {
-  const path = normalizePath(new URL(targetUrl, page.url()).pathname);
+  const targetParsed = new URL(targetUrl, page.url());
+  const path = normalizePath(targetParsed.pathname);
+  const fullTarget = targetParsed.pathname + targetParsed.search;
 
+  if (await isBrowserNetworkErrorPage(page)) {
+    console.warn(`[PMS E2E] Detected browser network error page while waiting for ${fullTarget}, recovering...`);
+    await recoverTargetPage(page, fullTarget, async () => {
+      await assertTargetControlsReady(page, path);
+    });
+    return;
+  }
+
+  await assertTargetControlsReady(page, path);
+}
+
+async function assertTargetControlsReady(page: Page, path: string): Promise<void> {
   if (path.includes('/approval-proposal') || path.includes('/approval-')) {
     await expect(page.locator('input[name="approval_action"]').first()).toBeAttached({ timeout: 30_000 });
     await expect(page.locator('#comment').last()).toBeVisible({ timeout: 30_000 });
@@ -679,7 +820,7 @@ async function waitForNotificationTargetReady(page: Page, targetUrl: string): Pr
   if (path.includes('/proposal')) {
     await expect(
       page.locator('#checklistForm')
-        .or(page.getByRole('button', { name: /Approve Submission|Request Revision/i }).first())
+        .or(page.getByRole('button', { name: /Submit Decision/i }).first())
     ).toBeAttached({ timeout: 30_000 });
   }
 }
@@ -764,16 +905,17 @@ async function recoverTargetPage(
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      await page.goto(toPmsUrl(pmsPath), { waitUntil: 'domcontentloaded' }).catch(() => undefined);
+      await page.evaluate(() => window.stop()).catch(() => undefined);
+      await safeGoto(page, toPmsUrl(pmsPath), { timeout: 30_000 }).catch(() => undefined);
       await expect(page.locator('#pmsTable')).toBeVisible({ timeout: 30_000 });
-      await page.goto('about:blank', { waitUntil: 'domcontentloaded' }).catch(() => undefined);
-      await page.goto(toPmsUrl(targetPath), { waitUntil: 'domcontentloaded' });
+      await safeGoto(page, toPmsUrl(targetPath), { timeout: 30_000 });
       await assertReady();
       return;
     } catch (error) {
       lastError = error;
+      await page.evaluate(() => window.stop()).catch(() => undefined);
       await page.goto('about:blank', { waitUntil: 'domcontentloaded' }).catch(() => undefined);
-      await page.waitForTimeout(1_000);
+      await page.waitForTimeout(attempt * 1_000);
     }
   }
 
@@ -816,18 +958,41 @@ async function isBrowserNetworkErrorPage(page: Page): Promise<boolean> {
 }
 
 async function settleRedirect(page: Page): Promise<void> {
-  await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => undefined);
+  try {
+    const currentPath = normalizePath(new URL(page.url()).pathname);
+    if (currentPath === '/pms') {
+      return;
+    }
+    await page.waitForURL(
+      (url) => normalizePath(url.pathname) === '/pms',
+      { timeout: 10_000, waitUntil: 'domcontentloaded' }
+    );
+  } catch {
+    await page.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => undefined);
+  }
+
+  if (await isBrowserNetworkErrorPage(page)) {
+    await safeGoto(page, toPmsUrl(pmsPath), { timeout: 30_000 }).catch(() => undefined);
+  }
 }
 
 async function assertPmsNotificationVisibleInBell(page: Page, notification: PmsNotification): Promise<void> {
+  if (notification.is_read) {
+    return;
+  }
   await ensurePmsList(page);
   await assertGlobalAppNotificationVisible(page, 'pms', notification);
 }
 
 function notificationTargetMatches(url: URL, targetUrl: string): boolean {
-  const expected = new URL(targetUrl, url.origin);
-  return normalizePath(url.pathname) === normalizePath(expected.pathname) &&
-    (!expected.search || url.search === expected.search);
+  try {
+    const expected = new URL(targetUrl, url.origin);
+    return normalizePath(url.pathname) === normalizePath(expected.pathname) &&
+      (!expected.search || url.search === expected.search);
+  } catch {
+    // url.origin may be "null" (e.g. for about:blank), making new URL() throw.
+    return false;
+  }
 }
 
 function assertNotificationOpenedExpectedProposal(page: Page, notification: PmsNotification): void {
@@ -866,6 +1031,14 @@ function notificationMatches(notification: PmsNotification, matcher: Notificatio
     return false;
   }
 
+  if (
+    matcher.ignoredProposal41Ids &&
+    notification.proposal41_id !== null &&
+    matcher.ignoredProposal41Ids.includes(notification.proposal41_id)
+  ) {
+    return false;
+  }
+
   if (matcher.hasProposal41Id !== undefined && (notification.proposal41_id !== null) !== matcher.hasProposal41Id) {
     return false;
   }
@@ -879,6 +1052,14 @@ function notificationMatches(notification: PmsNotification, matcher: Notificatio
   }
 
   if (matcher.messageIncludes && !textMatches(notification.message, matcher.messageIncludes)) {
+    return false;
+  }
+
+  if (matcher.titleExcludes && textMatches(notification.title, matcher.titleExcludes)) {
+    return false;
+  }
+
+  if (matcher.messageExcludes && textMatches(notification.message, matcher.messageExcludes)) {
     return false;
   }
 
@@ -924,7 +1105,7 @@ function normalizeExpectedNotificationAction(action: string): string {
   if (normalized.startsWith('rejected_')) {
     return 'REJECT';
   }
-  if (normalized === 'assignment_leader') {
+  if (normalized === 'assignment_leader' || normalized === 'assignment_staff') {
     return 'ASSIGN';
   }
   if (normalized === 'work_form41') {
@@ -948,13 +1129,13 @@ async function chooseOption(select: Locator, preferredLabel: RegExp): Promise<{ 
   );
 
   const preferred = options.find((option) => preferredLabel.test(option.label));
-  const fallback = options[0];
 
-  if (!preferred && !fallback) {
+
+  if (!preferred) {
     throw new Error('No selectable options were available.');
   }
 
-  return preferred ?? fallback;
+  return preferred;
 }
 
 function extractProposalIdFromHref(href: string): number | null {
@@ -972,11 +1153,11 @@ function extractProposalIdFromHref(href: string): number | null {
   return pathMatch ? Number(pathMatch[1]) : null;
 }
 
-function normalizePath(pathname: string): string {
+export function normalizePath(pathname: string): string {
   return pathname.replace(/\/$/, '') || '/';
 }
 
-function toPmsUrl(pathname: string): string {
+export function toPmsUrl(pathname: string): string {
   const baseUrl = new URL(process.env.BASE_URL ?? defaultBaseUrl);
   const targetUrl = new URL(pathname, baseUrl);
 
@@ -987,19 +1168,4 @@ function toPmsUrl(pathname: string): string {
 
   return targetUrl.toString();
 }
-
-async function restoreConfiguredOrigin(page: Page): Promise<void> {
-  const baseUrl = new URL(process.env.BASE_URL ?? defaultBaseUrl);
-  const currentUrl = new URL(page.url());
-
-  if (currentUrl.hostname !== baseUrl.hostname || currentUrl.origin === baseUrl.origin) {
-    return;
-  }
-
-  await page.goto(toPmsUrl(`${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`), {
-    waitUntil: 'domcontentloaded'
-  });
-}
-
-
 

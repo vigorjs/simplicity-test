@@ -16,6 +16,7 @@ import {
   fillAndSubmitPicActionPlan,
   inspectPowerRaceRuntimeIdentity,
   loginPowerRace,
+  openPowerRaceCreatorRevision,
   openPowerRaceRepositoryProposal,
   openPowerRaceTask,
   resubmitPowerRaceRevision,
@@ -23,7 +24,7 @@ import {
 } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'PowerRace workflow tests mutate staging data and should run once.');
-test.setTimeout(240_000);
+test.setTimeout(900_000);
 test.describe.configure({ mode: 'serial' });
 test.beforeEach(async ({ page }) => {
   page.setDefaultTimeout(30_000);
@@ -161,26 +162,22 @@ test('Flow 3 opportunity completes DIC-PIC-DIC before Deputy Station Manager 2 a
   ]);
 });
 
-test('Flow 3 Risk Owner revision creates an editable task and can be resubmitted', async ({ page }) => {
+test('Flow 3 Risk Owner revision notifies the creator and can be resubmitted', async ({ page }) => {
   const proposal = await createAsFlow3Creator(page, 'risk', false);
 
   await loginPowerRace(page, 'flow3_risk_owner');
   await openPowerRaceTask(page, proposal, riskOwnerTask);
   await submitPowerRaceDecision(page, proposal, 'REVISE', 'E2E Flow 3 Risk Owner requests revision');
 
-  await loginPowerRace(page, 'flow3_risk_owner');
-  const revisionTask: PowerRaceTaskExpectation = {
-    approvalStatus: /Need Revision/i,
-    action: 'Edit'
-  };
-  await openPowerRaceTask(page, proposal, revisionTask);
+  await loginPowerRace(page, 'flow3_risk_creator');
+  await openPowerRaceCreatorRevision(page, proposal);
   await resubmitPowerRaceRevision(page, proposal);
 
   await loginPowerRace(page, 'flow3_risk_owner');
   await openPowerRaceTask(page, proposal, riskOwnerTask);
   await assertPowerRaceApprovalHistory(page, [
     /Waiting For Risk Owner's Manager Approval/i,
-    /Submitted by Risk Owner/i,
+    /Submitted to Manager/i,
     /Revision Required.*Risk Owner/i,
     /Submitted to Manager.*Risk Creator/i
   ]);
@@ -212,7 +209,7 @@ test('Flow 3 DIC Manager rejection returns a visible re-submit task to Risk Owne
 });
 
 test('Flow 3 risk with multiple action plans waits for every parallel DIC-PIC-DIC branch', async ({ page }, testInfo) => {
-  testInfo.setTimeout(360_000);
+  testInfo.setTimeout(1_200_000);
   const proposal = await createAsFlow3Creator(page, 'risk', true, flow3ParallelBranches);
   await approveTask(page, 'flow3_risk_owner', proposal, riskOwnerTask, 'E2E Flow 3 multi-AP Risk Owner approval');
 

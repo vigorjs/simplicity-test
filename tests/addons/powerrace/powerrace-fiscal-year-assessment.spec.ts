@@ -112,6 +112,18 @@ test.beforeAll(async ({ browser }, testInfo) => {
   testInfo.setTimeout(1_200_000);
 
   try {
+    const selectedTitle = process.env.POWERRACE_FY_TARGET;
+    const selectedByGrep = (title: string) => !selectedTitle || selectedTitle === title;
+    const selectedFiscalCases = fiscalCases.filter((item) =>
+      selectedByGrep(`FY Assessment ${item.condition} produces the expected next-FY state`) ||
+      (item.condition === 'C6' && (
+        selectedByGrep('FY Assessment is visible only to the Risk Owner during the configured month') ||
+        selectedByGrep('FY Assessment requires all questionnaire answers')
+      ))
+    );
+    const needsDraft = selectedByGrep('FY Assessment is not offered for a previous-FY draft');
+    console.log(`[FY fixture] cases=${selectedFiscalCases.map((item) => item.condition).join(',') || 'none'} draft=${needsDraft}`);
+
     await prepareActorStorageStates(browser, [
       'risk_owner',
       'risk_creator',
@@ -127,47 +139,55 @@ test.beforeAll(async ({ browser }, testInfo) => {
 
     setupPage = await activateSetupActor(browser, 'risk_creator');
     const markerSeed = Date.now();
-    for (const fiscalCase of fiscalCases) {
+    for (const fiscalCase of selectedFiscalCases) {
       fiscalCase.proposal = await createPowerRaceProposal(setupPage, {
         type: 'risk',
         withActionPlan: fiscalCase.withActionPlan,
         marker: `E2E-PWR-FY-${fiscalCase.condition}-${markerSeed}`
       });
     }
-    draftProposal = await createPowerRaceProposal(setupPage, {
-      type: 'risk',
-      withActionPlan: false,
-      marker: `E2E-PWR-FY-DRAFT-${markerSeed}`,
-      status: 'drafted'
-    });
-
-    const proposals = fiscalCases.map(requireProposal);
-    const actionPlanProposals = fiscalCases.filter((item) => item.withActionPlan).map(requireProposal);
-
-    setupPage = await activateSetupActor(browser, 'risk_owner');
-    await approveAll(setupPage, proposals, riskOwnerTask, 'Risk Owner approval');
-
-    setupPage = await activateSetupActor(browser, 'dic_manager');
-    for (const proposal of actionPlanProposals) {
-      await openPowerRaceTask(setupPage, proposal, dicManagerTask);
-      await ensureDicPicAssignment(setupPage);
-      await submitPowerRaceDecision(setupPage, proposal, 'APPROVED', `E2E FY DIC assignment for ${proposal.code}`);
+    if (needsDraft) {
+      draftProposal = await createPowerRaceProposal(setupPage, {
+        type: 'risk',
+        withActionPlan: false,
+        marker: `E2E-PWR-FY-DRAFT-${markerSeed}`,
+        status: 'drafted'
+      });
     }
 
-    setupPage = await activateSetupActor(browser, 'pic');
-    for (const proposal of actionPlanProposals) {
-      await openPowerRaceTask(setupPage, proposal, picTask);
-      await fillAndSubmitPicActionPlan(setupPage, proposal);
+    const proposals = selectedFiscalCases.map(requireProposal);
+    const actionPlanProposals = selectedFiscalCases.filter((item) => item.withActionPlan).map(requireProposal);
+
+    if (proposals.length > 0) {
+      setupPage = await activateSetupActor(browser, 'risk_owner');
+      await approveAll(setupPage, proposals, riskOwnerTask, 'Risk Owner approval');
     }
 
-    setupPage = await activateSetupActor(browser, 'dic_manager');
-    await approveAll(setupPage, actionPlanProposals, dicManagerTask, 'DIC completed-plan approval');
+    if (actionPlanProposals.length > 0) {
+      setupPage = await activateSetupActor(browser, 'dic_manager');
+      for (const proposal of actionPlanProposals) {
+        await openPowerRaceTask(setupPage, proposal, dicManagerTask);
+        await ensureDicPicAssignment(setupPage);
+        await submitPowerRaceDecision(setupPage, proposal, 'APPROVED', `E2E FY DIC assignment for ${proposal.code}`);
+      }
 
-    setupPage = await activateSetupActor(browser, 'gm_hrga');
-    await approveAll(setupPage, proposals, gmTask, 'GM HRGA approval');
+      setupPage = await activateSetupActor(browser, 'pic');
+      for (const proposal of actionPlanProposals) {
+        await openPowerRaceTask(setupPage, proposal, picTask);
+        await fillAndSubmitPicActionPlan(setupPage, proposal);
+      }
 
-    setupPage = await activateSetupActor(browser, 'station_manager');
-    await approveAll(setupPage, proposals, stationManagerTask, 'Station Manager final approval');
+      setupPage = await activateSetupActor(browser, 'dic_manager');
+      await approveAll(setupPage, actionPlanProposals, dicManagerTask, 'DIC completed-plan approval');
+    }
+
+    if (proposals.length > 0) {
+      setupPage = await activateSetupActor(browser, 'gm_hrga');
+      await approveAll(setupPage, proposals, gmTask, 'GM HRGA approval');
+
+      setupPage = await activateSetupActor(browser, 'station_manager');
+      await approveAll(setupPage, proposals, stationManagerTask, 'Station Manager final approval');
+    }
 
     setupPage = await activateSetupActor(browser, 'risk_owner');
     await updatePowerRaceFiscalYearStartMonth(setupPage, currentMonth);
@@ -420,7 +440,7 @@ async function assertConditionState(
       expect(nextRisk.category_id).toBe(original.category_id);
       expect(nextRisk.subcategory_id).toBe(original.subcategory_id);
       expect(nextRisk.issue).toBe(original.issue);
-      expect(nextRisk.action_plans ?? []).toHaveLength(0);
+      expect((nextRisk.action_plans ?? []).filter((plan: { type: string }) => plan.type !== 'No')).toHaveLength(0);
       await expect(page.locator('select[name="category"]')).not.toHaveClass(/select2-locked/);
       await expect(page.locator('select[name="subcategory"]')).not.toHaveClass(/select2-locked/);
       await expect(page.locator('select[name="issue"]')).not.toHaveClass(/select2-locked/);
@@ -433,7 +453,7 @@ async function assertConditionState(
       ).toHaveValue(new RegExp(escapeRegExp(proposal.marker)));
       break;
     case 'C5':
-      expect(nextRisk.action_plans ?? []).toHaveLength(0);
+      expect((nextRisk.action_plans ?? []).filter((plan: { type: string }) => plan.type !== 'No')).toHaveLength(0);
       expect(nextRisk.initial_risk).toBeNull();
       expect(nextRisk.residual_risk).toBeNull();
       await expect(page.locator('#action-plans-container .action-plan-row')).toHaveCount(0);

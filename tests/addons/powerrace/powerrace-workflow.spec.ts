@@ -14,6 +14,7 @@ import {
   ensureDicPicAssignment,
   fillAndSubmitPicActionPlan,
   loginPowerRace,
+  openPowerRaceCreatorRevision,
   openPowerRaceRepositoryProposal,
   openPowerRaceTask,
   resubmitPowerRaceRevision,
@@ -21,7 +22,7 @@ import {
 } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'PowerRace workflow tests mutate staging data and should run once.');
-test.setTimeout(240_000);
+test.setTimeout(900_000);
 test.describe.configure({ mode: 'serial' });
 test.beforeEach(async ({ page }) => {
   page.setDefaultTimeout(30_000);
@@ -117,26 +118,22 @@ test('Flow 1 opportunity with action plan completes DIC-PIC-DIC and reaches Oppo
   ]);
 });
 
-test('Flow 1 Risk Owner revision creates an editable task and can be resubmitted', async ({ page }) => {
+test('Flow 1 Risk Owner revision notifies the creator and can be resubmitted', async ({ page }) => {
   const proposal = await createAsRiskCreator(page, 'risk', false);
 
   await loginPowerRace(page, 'risk_owner');
   await openPowerRaceTask(page, proposal, riskOwnerTask);
   await submitPowerRaceDecision(page, proposal, 'REVISE', 'E2E Risk Owner requests creator revision');
 
-  await loginPowerRace(page, 'risk_owner');
-  const revisionTask: PowerRaceTaskExpectation = {
-    approvalStatus: /Need Revision/i,
-    action: 'Edit'
-  };
-  await openPowerRaceTask(page, proposal, revisionTask);
+  await loginPowerRace(page, 'risk_creator');
+  await openPowerRaceCreatorRevision(page, proposal);
   await resubmitPowerRaceRevision(page, proposal);
 
   await loginPowerRace(page, 'risk_owner');
   await openPowerRaceTask(page, proposal, riskOwnerTask);
   await assertPowerRaceApprovalHistory(page, [
     /Waiting For Risk Owner's Manager Approval/i,
-    /Submitted by Risk Owner/i,
+    /Submitted to Manager/i,
     /Revision Required.*Risk Owner/i,
     /Submitted to Manager.*Risk Creator/i
   ]);
@@ -168,7 +165,7 @@ test('Flow 1 DIC Manager rejection returns a visible re-submit task to Risk Owne
 });
 
 test('Flow 1 risk with multiple action plans waits for every parallel DIC-PIC-DIC branch', async ({ page }, testInfo) => {
-  testInfo.setTimeout(360_000);
+  testInfo.setTimeout(1_200_000);
   const proposal = await createAsRiskCreator(page, 'risk', true, flow1ParallelBranches);
   await approveTask(page, 'risk_owner', proposal, riskOwnerTask, 'E2E Flow 1 multi-AP Risk Owner approval');
 

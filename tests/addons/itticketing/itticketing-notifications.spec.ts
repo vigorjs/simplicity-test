@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { getItTicketingCredential } from '../../shared/credentials';
 import {
   assertMemberTracking,
   assertSupportRequiredDate,
@@ -11,11 +12,19 @@ import {
 } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'IT Ticketing notification diagnostics mutate staging data once.');
+test.use({
+  actionTimeout: 30_000,
+  viewport: null,
+  launchOptions: {
+    args: ['--start-maximized']
+  }
+});
 test.setTimeout(600_000);
 
 test('IT Ticketing notifications link the same Support ticket across actors', async ({ page }) => {
   const browserErrors = collectPageErrors(page);
   const diagnosticIssues: string[] = [];
+  const technicianUsername = getItTicketingCredential('technician').username;
 
   await loginItTicketing(page, 'member');
   await assertSupportRequiredDate(page);
@@ -29,7 +38,7 @@ test('IT Ticketing notifications link the same Support ticket across actors', as
   });
   if (createdIssue) diagnosticIssues.push(createdIssue);
 
-  await assignTicketAsAdmin(page, ticket.requestId, 'it.alert', 'E2E notification assignment');
+  await assignTicketAsAdmin(page, ticket.requestId, technicianUsername, 'E2E notification assignment');
 
   await loginItTicketing(page, 'technician');
   const assignedIssue = await probeNotification(page, {

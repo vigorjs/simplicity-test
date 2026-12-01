@@ -1,63 +1,82 @@
-import { test } from '@playwright/test';
-import {
-  createForm41StaffQueue,
-  openForm41Task,
-  reviewFirstForm41Item,
-  submitAssignedForm41
-} from './form41-helpers';
-import {
-  assertPmsNotification,
-  assertProposalVisibleInPmsList,
-  loginPms,
-  openPmsNotification,
-  pmsLeaderAssignmentTitlePattern
-} from './helpers';
+import { expect } from '@playwright/test';
+import { test } from './fixtures';
+import { loginPms, waitForPmsTable } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'PMS workflow tests mutate data and run once.');
 test.describe.configure({ mode: 'serial' });
-test.setTimeout(600_000);
+test.beforeEach(async () => {
+  test.setTimeout(600_000);
+});
 
-test('Form41 ENG revision notifies staff and can be resubmitted for leader review', async ({ page }) => {
-  const proposal = await createForm41StaffQueue(page);
+test('PMS list reports a load failure and recovers through Retry', async ({ page }) => {
+  await loginPms(page, 'applicant');
 
-  const assignment = await openForm41Task(page, 'eng_staff', proposal, 'work_form41');
-  await submitAssignedForm41(page);
+  const loadError = page.locator('#pmsTableLoadError');
+  const hasLoadErrorElement = await loadError.count().then((c) => c > 0).catch(() => false);
+  expect(hasLoadErrorElement, 'Latest PMS must expose list load errors').toBe(true);
 
-  await loginPms(page, 'eng_leader');
-  await assertProposalVisibleInPmsList(page, proposal.title);
-  const leaderNotification = await assertPmsNotification(page, {
-    proposalId: proposal.id,
-    action: 'work_form41',
-    titleIncludes: pmsLeaderAssignmentTitlePattern
-  }, 60_000);
-  await openPmsNotification(page, leaderNotification);
-  const revisedItemId = await reviewFirstForm41Item(
-    page,
-    'revision',
-    'E2E Engineering Leader requests Form41 correction'
-  );
-
-  await loginPms(page, 'eng_staff');
-  await assertProposalVisibleInPmsList(page, proposal.title);
-  const revision = await assertPmsNotification(page, {
-    proposalId: proposal.id,
-    proposal41Id: revisedItemId,
-    action: 'revision_form41'
-  }, 60_000);
-  await openPmsNotification(page, revision);
-  await submitAssignedForm41(page);
-
-  await loginPms(page, 'eng_leader');
-  await assertProposalVisibleInPmsList(page, proposal.title);
-  const resubmittedReviewNotification = await assertPmsNotification(page, {
-    proposalId: proposal.id,
-    action: 'work_form41',
-    titleIncludes: pmsLeaderAssignmentTitlePattern
-  }, 60_000);
-  await openPmsNotification(page, resubmittedReviewNotification);
-
-  test.info().annotations.push({
-    type: 'form41-assignment',
-    description: `Initial assignment notification ${assignment.id}`
+  await page.route('**/pms/proposal_data', async (route) => {
+    await route.fulfill({
+      status: 503,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'E2E simulated list failure' })
+    });
   });
+
+  await page.getByRole('button', { name: /refresh/i }).click();
+
+  await expect(loadError).toBeVisible({ timeout: 30_000 });
+  await expect(loadError).toContainText(/could not be loaded/i);
+  await expect(page.locator('#pmsTable_processing')).toBeHidden();
+  await expect(waitForPmsTable(page, 5_000)).rejects.toThrow('HTTP 503');
+
+  await page.unroute('**/pms/proposal_data');
+  await page.locator('#pmsTableRetry').click();
+  await waitForPmsTable(page, 30_000);
+  await expect(loadError).toBeHidden();
+});
+
+test('PMS list recovers from one failed network request after actor login', async ({ page }) => {
+  let requests = 0;
+  await page.route('**/pms/proposal_data', async route => {
+    requests += 1;
+    if (requests === 1) {
+      await route.abort('connectionreset');
+      return;
+    }
+    await route.continue();
+  });
+
+  await loginPms(page, 'deputy_station_manager');
+  expect(requests).toBe(2);
+  await expect(page.locator('#pmsTableLoadError')).toBeHidden();
+  await expect(page.locator('#pmsTable > tbody > tr').first()).toBeVisible();
+});
+
+test('PMS list signs in again when the session expires during initial loading', async ({ page }) => {
+  const sessionChecked = page.waitForResponse(response =>
+    new URL(response.url()).pathname === '/session-mgmt/check' && response.status() === 200
+  );
+  let requests = 0;
+  await page.route('**/pms/proposal_data', async route => {
+    requests += 1;
+    if (requests === 1) {
+      await sessionChecked;
+      await page.context().clearCookies();
+      await route.fulfill({
+        status: 401,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Session expired' })
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await loginPms(page, 'deputy_station_manager');
+  expect(requests).toBe(2);
+  const session = await page.request.get('/session-mgmt/check');
+  expect(session.status()).toBe(200);
+  await expect(page.locator('#pmsTableLoadError')).toBeHidden();
+  await expect(page.locator('#pmsTable > tbody > tr').first()).toBeVisible();
 });

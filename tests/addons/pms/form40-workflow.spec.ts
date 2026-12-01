@@ -1,4 +1,5 @@
-import { Page, test } from '@playwright/test';
+import { Page } from '@playwright/test';
+import { test } from './fixtures';
 import {
   assertPmsNotification,
   assertProposalVisibleInPmsList,
@@ -91,7 +92,8 @@ test('Dept Leader can request revision and Applicant can resubmit the proposal',
   const resubmittedNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
     action: 'approval_form40',
-    messageIncludes: /resubmitted/i
+    isRead: false,
+    messageIncludes: /submitted a revision for your review/i
   });
   await openPmsNotification(page, resubmittedNotification);
 });
@@ -139,12 +141,13 @@ test('Dept Manager can request revision and Applicant can resubmit the proposal'
   await openPmsNotification(page, applicantRevisionNotification);
   await resubmitProposal(page, 'E2E Applicant resubmit after Dept Manager revision');
 
-  await loginPms(page, 'applicant_dept_lead');
+  await loginPms(page, 'applicant_dept_mgr');
   await assertProposalVisibleInPmsList(page, proposal.title);
   const resubmittedNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
-    action: 'approval_form40',
-    messageIncludes: /resubmitted/i
+    action: 'approval_manager_form40',
+    isRead: false,
+    messageIncludes: /submitted a revision for your review/i
   });
   await openPmsNotification(page, resubmittedNotification);
 });
@@ -188,11 +191,17 @@ test('ENG Manager can assign ENG Leader and ENG Leader can assign Form41 to ENG 
   await assertProposalVisibleInPmsList(page, proposal.title);
   const engLeaderNotification = await assertPmsNotification(page, {
     proposalId: proposal.id,
-    action: 'work_form41',
+    action: 'assignment_staff',
     titleIncludes: pmsLeaderAssignmentTitlePattern
   });
   await openPmsNotification(page, engLeaderNotification);
   await assignEngineeringStaffForForm41(page);
+  await assertPmsNotification(page, {
+    proposalId: proposal.id,
+    action: 'assignment_leader',
+    titleIncludes: pmsLeaderAssignmentTitlePattern,
+    isRead: true
+  });
 
   await loginPms(page, 'eng_staff');
   await assertProposalVisibleInPmsList(page, proposal.title);

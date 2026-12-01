@@ -20,7 +20,9 @@ export async function assertGlobalAppNotificationVisible(
   }
 
   await expectGlobalAppNotificationAvailable(page, appPath, notification);
-  return page.locator('body');
+  throw new Error(
+    `Global app notification ${notification.id} for ${appPath} exists in the API but is not visible in the notification bell.`
+  );
 }
 
 export async function openGlobalAppNotification(
@@ -35,12 +37,9 @@ export async function openGlobalAppNotification(
   }
 
   await expectGlobalAppNotificationAvailable(page, appPath, notification);
-  const targetUrl = notification.url;
-  if (!targetUrl) {
-    throw new Error(`Global app notification ${notification.id} for ${appPath} does not contain a target url.`);
-  }
-
-  await page.goto(toAbsoluteUrl(targetUrl), { waitUntil: 'domcontentloaded' });
+  throw new Error(
+    `Global app notification ${notification.id} for ${appPath} exists in the API but is not visible in the notification bell.`
+  );
 }
 
 async function findGlobalAppNotificationItem(
@@ -59,7 +58,11 @@ async function findGlobalAppNotificationItem(
       `[data-app-notification-detail-item][data-app-path="${normalizedPath}"][data-notification-id="${notification.id}"]`
     )
     .first();
-  if (await byId.isVisible({ timeout: 2_000 }).catch(() => false)) {
+  const isVisibleById = await byId
+    .waitFor({ state: 'visible', timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (isVisibleById) {
     await assertNotificationText(byId, notification);
     return byId;
   }
@@ -67,7 +70,11 @@ async function findGlobalAppNotificationItem(
   if (await byId.count()) {
     await forceShowElement(byId, 'flex').catch(() => undefined);
   }
-  if (await byId.isVisible({ timeout: 500 }).catch(() => false)) {
+  const isVisibleByIdForced = await byId
+    .waitFor({ state: 'visible', timeout: 500 })
+    .then(() => true)
+    .catch(() => false);
+  if (isVisibleByIdForced) {
     await assertNotificationText(byId, notification);
     return byId;
   }
@@ -78,7 +85,11 @@ async function findGlobalAppNotificationItem(
     .filter({ hasText: notification.message ?? notification.title ?? 'Notification' })
     .first();
 
-  if (await byText.isVisible({ timeout: 2_000 }).catch(() => false)) {
+  const isVisibleByText = await byText
+    .waitFor({ state: 'visible', timeout: 3_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (isVisibleByText) {
     await assertNotificationText(byText, notification);
     return byText;
   }
@@ -99,13 +110,25 @@ async function openGlobalNotificationDropdown(page: Page): Promise<void> {
     });
   }
   await expect(button).toBeVisible({ timeout: 10_000 });
-  if (!(await dropdown.isVisible().catch(() => false))) {
+  const clickBellAndWaitForRefresh = async (): Promise<void> => {
+    const refreshPromise = page.waitForResponse(
+      (response) => response.url().includes('/notifications/apps/unread-flat') && response.request().method() === 'GET',
+      { timeout: 15_000 }
+    );
     await button.click({ force: true });
+    const response = await refreshPromise;
+    expect(response.ok(), 'expected notification bell refresh to succeed').toBeTruthy();
+  };
+
+  // Reopening is intentional: a prior visibility assertion may have left the
+  // dropdown open. Clicking it again mirrors the user's refresh path and
+  // prevents a stale, already-rendered list from being reused.
+  if (await dropdown.isVisible().catch(() => false)) {
+    await clickBellAndWaitForRefresh();
+    await expect(dropdown).toBeHidden({ timeout: 5_000 });
   }
 
-  if (!(await dropdown.isVisible({ timeout: 5_000 }).catch(() => false))) {
-    await button.click({ force: true });
-  }
+  await clickBellAndWaitForRefresh();
 
   if (!(await dropdown.isVisible({ timeout: 3_000 }).catch(() => false))) {
     await forceShowElement(dropdown, 'flex');
@@ -113,6 +136,22 @@ async function openGlobalNotificationDropdown(page: Page): Promise<void> {
 
   await expect(dropdown).toBeAttached({ timeout: 15_000 });
   await expect(page.locator('#notification-list')).toBeAttached({ timeout: 15_000 });
+
+  // Wait for notification items to actually load from the server before interacting.
+  // Notifications are fetched asynchronously after the dropdown opens, so the list
+  // container may be attached but still empty while the fetch is in progress.
+  const notificationItem = page.locator(
+    '[data-app-notification-detail-item], #notification-list .notification-item, #notification-list > *:not(.loading-spinner):not(.skeleton)'
+  );
+  const emptyState = page.locator(
+    '#notification-list [data-app-filter-empty], #notification-list .no-notifications, #notification-list .empty-state'
+  );
+
+  await notificationItem
+    .first()
+    .or(emptyState.first())
+    .waitFor({ state: 'attached', timeout: 15_000 })
+    .catch(() => undefined);
 }
 
 async function expectGlobalAppNotificationAvailable(
@@ -139,7 +178,10 @@ async function expectGlobalAppNotificationAvailable(
 
   const match = notifications.find((candidate) => notificationMatches(candidate, normalizedPath, notification));
   if (!match) {
-    await expect(page.locator('#notif-btn')).toBeAttached({ timeout: 10_000 });
+    throw new Error(
+      `Global unread notification ${notification.id} for ${appPath} is absent from the notification APIs. ` +
+      `Available IDs: ${notifications.map((candidate) => candidate.id).join(', ') || 'none'}.`
+    );
   }
 }
 
@@ -155,11 +197,11 @@ async function assertNotificationText(locator: Locator, notification: AppNotific
 async function clickNotificationItem(item: Locator): Promise<void> {
   const main = item.locator('.notification-flat-main').first();
   if (await main.isVisible().catch(() => false)) {
-    await main.click();
+    await main.click({ noWaitAfter: true, timeout: 5_000 });
     return;
   }
 
-  await item.click();
+  await item.click({ noWaitAfter: true, timeout: 5_000 });
 }
 
 async function forceShowElement(locator: Locator, display: string): Promise<void> {
@@ -198,16 +240,4 @@ function notificationMatches(candidate: AppNotification, appPath: string, notifi
     (!notification.title || candidate.title === notification.title) &&
     (!notification.message || candidate.message === notification.message)
   );
-}
-
-function toAbsoluteUrl(pathname: string): string {
-  const baseUrl = new URL(process.env.BASE_URL ?? 'https://localhost:5333');
-  const targetUrl = new URL(pathname, baseUrl);
-
-  if (targetUrl.hostname === baseUrl.hostname) {
-    targetUrl.protocol = baseUrl.protocol;
-    targetUrl.port = baseUrl.port;
-  }
-
-  return targetUrl.toString();
 }

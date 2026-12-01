@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { getItTicketingCredential } from '../../shared/credentials';
 import {
   assertMemberTicketVisible,
   assertMemberTracking,
@@ -17,11 +18,20 @@ import {
 } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'IT Ticketing workflow mutates staging data and should run once.');
+test.use({
+  actionTimeout: 30_000,
+  viewport: null,
+  launchOptions: {
+    args: ['--start-maximized']
+  }
+});
 test.setTimeout(600_000);
 test.describe.configure({ mode: 'serial' });
 
 test('Problem ticket follows Member → Admin → Technician → Technician 2 → Closed lifecycle', async ({ page }) => {
   const browserErrors = collectPageErrors(page);
+  const technicianUsername = getItTicketingCredential('technician').username;
+  const technician2Username = getItTicketingCredential('technician_2').username;
 
   await test.step('Member validates forms and creates an Open problem ticket', async () => {
     await loginItTicketing(page, 'member');
@@ -40,28 +50,34 @@ test('Problem ticket follows Member → Admin → Technician → Technician 2 �
     return created;
   });
 
-  await test.step('Admin assigns the ticket to it.alert with API, list, and history assertions', async () => {
+  await test.step(`Admin assigns the ticket to ${technicianUsername} with API, list, and history assertions`, async () => {
     await loginItTicketing(page, 'admin');
     await assertRoleAccess(page, 'admin');
-    const detail = await assignTicketAsAdmin(page, ticket.requestId, 'it.alert', 'E2E Admin assignment to it.alert');
+    const detail = await assignTicketAsAdmin(
+      page,
+      ticket.requestId,
+      technicianUsername,
+      `E2E Admin assignment to ${technicianUsername}`
+    );
     expect(detail.activity_log?.some((activity) =>
       activity.activity_type === 'assignment' && /assigned/i.test(activity.description)
     )).toBeTruthy();
     await findRequestRow(page, ticket.requestId, 'assigned');
   });
 
-  await test.step('First technician sees the scoped ticket and reassigns it to portal.admin', async () => {
+  await test.step(`First technician sees the scoped ticket and reassigns it to ${technician2Username}`, async () => {
     await loginItTicketing(page, 'technician');
     await assertRoleAccess(page, 'technician');
     await findRequestRow(page, ticket.requestId, 'assigned');
+    const reassignNote = `E2E Technician reassign to ${technician2Username}`;
     const detail = await reassignTicket(
       page,
       ticket.requestId,
-      'portal.admin',
-      'E2E Technician reassign to portal.admin'
+      technician2Username,
+      reassignNote
     );
     expect(detail.activity_log?.some((activity) =>
-      activity.activity_type === 'assignment' && activity.note === 'E2E Technician reassign to portal.admin'
+      activity.activity_type === 'assignment' && activity.note === reassignNote
     )).toBeTruthy();
   });
 

@@ -2,7 +2,8 @@ import { expect, Locator, Page, Response } from '@playwright/test';
 import {
   assertGlobalAppNotificationVisible,
   openGlobalAppNotification
-} from '../../shared/app-notifications';
+} from './notifications';
+import { switchBudgetChangeActor } from './fixtures';
 import { loginAs } from '../../shared/auth';
 import { getBudgetChangeCredential } from '../../shared/credentials';
 
@@ -17,6 +18,8 @@ export type BudgetChangeCredentialKey =
   | 'president_director'
   | 'eng_manager'
   | 'gm_planning_coordination'
+  | 'deputy_station_manager_2'
+  | 'applicant_dept_mgr_bjs_dsm2'
   | 'deputy_station_manager'
   | 'station_manager'
   | 'act_manager'
@@ -35,8 +38,9 @@ export type BudgetChangeCreateScenario = {
   originalAmount: number;
   newAmount: number;
   expectedCurrentApproval: string;
-  expectedNextApproval: string;
+  expectedNextApproval?: string;
   expectedDynamicApproverNames?: string[];
+  expectedBodWarning?: boolean;
 };
 
 export type CreatedBudgetChangeProposal = {
@@ -54,6 +58,7 @@ export type BudgetChangeListRow = {
   proposal_type: string;
   request_applicant_amount?: number;
   optimization_other_dept_amount?: number;
+  overall_amount?: number;
   applicant?: {
     id: number;
     name: string;
@@ -73,6 +78,7 @@ export type BudgetChangeListRow = {
     approver_name: string | null;
     created_at: string;
     is_by_manager?: boolean;
+    is_delegated?: boolean;
     step: number;
   }>;
   next_approval_step?: {
@@ -91,12 +97,14 @@ export type BudgetChangeNotification = {
   is_read: boolean;
   created_at: string | null;
   url?: string | null;
+  action?: string;
+  is_need_action?: boolean;
 };
 
 type BudgetChangeCategory =
   | 'Optimization in the Department Budget'
   | 'Increase in the Department Budget'
-  | 'Increase in the Company Budget'
+  | 'Increase or Decrease in the Company Budget'
   | 'Additional Budget for Multi Years Contract'
   | 'Additional Budget for Pre-Approval of Annual Budget'
   | 'Utilization of Contingency for Major Overhaul';
@@ -116,6 +124,7 @@ type NotificationMatcher = {
 
 type DelegationOptions = {
   delegateeName: string;
+  delegateeId?: number;
   reason?: string;
   startDate?: string;
   endDate?: string;
@@ -126,31 +135,36 @@ const budgetChangePath = '/budgetchange';
 const budgetChangeTableSelector = '#bcTable, #baplTable';
 
 export async function loginBudgetChange(page: Page, key: BudgetChangeCredentialKey): Promise<void> {
+  const restored = await switchBudgetChangeActor(page, key);
   const credential = getBudgetChangeCredential(key);
-  let lastError: unknown;
-
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      lastError = undefined;
-      await page.evaluate(() => window.stop()).catch(() => undefined);
-      await page.context().clearCookies();
-      await loginAs(page, credential);
-      await page.goto(toBudgetChangeUrl(budgetChangePath), { waitUntil: 'domcontentloaded' }).catch(() => undefined);
-
-      if (await waitForBudgetChangeTable(page, 15_000)) {
-        return;
-      }
-    } catch (error) {
-      lastError = error;
-      await page.waitForTimeout(500);
-    }
+  const authenticated = restored && (await page.request.get('/session-mgmt/check', {
+    timeout: 15_000, maxRetries: 2
+  })).status() === 200;
+  if (!authenticated) await loginAs(page, credential, '/budgetchange/', { loginWaitUntil: 'domcontentloaded' });
+  await gotoWithRetries(page, budgetChangePath);
+  await expect(page, `Actor ${key} (${credential.username}) must have access to Budget Change`).toHaveURL(/\/budgetchange\/?(?:\?.*)?$/);
+  await expect(page.locator(budgetChangeTableSelector).first()).toBeVisible({timeout:30_000});
+  await expect(page.locator('#bcTable')).toHaveAttribute('data-budgetchange-username', credential.username);
+  const scripts = (await page.locator('script').allTextContents()).join('\n');
+  const renderedRoles = scripts.match(/let roles = "([^"]*)"/);
+  expect(renderedRoles, `Budget Change roles must be rendered for actor ${key}`).toBeTruthy();
+  const roles = (renderedRoles?.[1] ?? '').replace(/&amp;/g,'&').split(',').map(role=>role.trim());
+  const expectedRoles: Record<BudgetChangeCredentialKey, string[]> = {
+    applicant_dept_mgr_bjp:['APPLICANT'], applicant_dept_mgr_bjs:['APPLICANT'],
+    applicant_dept_mgr_bjs_dsm2:['APPLICANT'], drafter_bjs:['STAFF'],
+    bjp_gm_dept:['GM of HRGA & CSR','GM Biz Dev. & Logistics','GM of F&A'],
+    bjp_gm_finance:['GM of F&A'], technical_director:['Technical Director'],
+    finance_director:['Finance Director'], president_director:['President Director'],
+    eng_manager:['Engineering Manager'], gm_planning_coordination:['GM of Planning & Coordination'],
+    deputy_station_manager:['Deputy Station Manager'], deputy_station_manager_2:['Deputy Station Manager 2'],
+    station_manager:['Station Manager'], act_manager:['ACT Manager'],
+    finance_staff_leader_bjs:['Finance'], finance_staff_leader_bjp:['Finance']
+  };
+  expect(roles.some(role=>expectedRoles[key].includes(role)), `Actor ${key} requires one of ${expectedRoles[key].join(', ')}; actual roles: ${roles.join(', ')}`).toBeTruthy();
+  if (key==='deputy_station_manager' || key==='deputy_station_manager_2') {
+    const other = key==='deputy_station_manager' ? 'Deputy Station Manager 2' : 'Deputy Station Manager';
+    expect(roles, 'DSM test accounts must not carry the opposite DSM role').not.toContain(other);
   }
-
-  if (lastError) {
-    throw lastError;
-  }
-
-  await expect(page.locator(budgetChangeTableSelector).first()).toBeVisible({ timeout: 30_000 });
 }
 
 export async function createBudgetChangeProposal(
@@ -161,6 +175,7 @@ export async function createBudgetChangeProposal(
 ): Promise<CreatedBudgetChangeProposal> {
   await gotoWithRetries(page, `${budgetChangePath}/create`);
   await expect(page.locator('#budget-change-form')).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator('#budget-change-form')).toHaveAttribute('data-ready', 'true');
 
   await fillBudgetChangeForm(page, scenario, proposalTitle);
 
@@ -171,8 +186,10 @@ export async function createBudgetChangeProposal(
     { timeout: 60_000 }
   );
 
-  await page.locator(`button[data-status="${submitStatus}"]`).click();
-  const storeResponse = await storeResponsePromise;
+  const [storeResponse] = await Promise.all([
+    storeResponsePromise,
+    page.locator(`button[data-status="${submitStatus}"]`).click()
+  ]);
   const storeResponseText = await storeResponse.text();
   expect(
     storeResponse.ok(),
@@ -183,7 +200,7 @@ export async function createBudgetChangeProposal(
   expect(typeof payload.id, `expected created proposal id, got ${JSON.stringify(payload)}`).toBe('number');
 
   await clickSweetAlertConfirmIfVisible(page);
-  await page.waitForURL((url) => normalizePath(url.pathname) === budgetChangePath, { timeout: 30_000 }).catch(() => undefined);
+  await page.waitForURL((url) => normalizePath(url.pathname) === budgetChangePath, { timeout: 30_000, waitUntil: 'domcontentloaded' });
 
   return {
     id: payload.id,
@@ -193,8 +210,9 @@ export async function createBudgetChangeProposal(
 
 export async function assertBudgetChangeVisibleInList(page: Page, proposalTitle: string): Promise<BudgetChangeListRow> {
   await ensureBudgetChangeList(page);
+  await clickSweetAlertConfirmIfVisible(page, 500);
 
-  const responsePromise = waitForProposalListResponse(page);
+  const responsePromise = waitForProposalListResponse(page, proposalTitle);
   const filter = page.locator('#filterTitle');
   await filter.fill(proposalTitle);
   await filter.dispatchEvent('keyup');
@@ -208,7 +226,23 @@ export async function assertBudgetChangeVisibleInList(page: Page, proposalTitle:
     throw new Error(`Could not find Budget Change proposal "${proposalTitle}" in list response.`);
   }
 
-  await expect(page.locator(`${budgetChangeTableSelector} tbody`).first()).toContainText(proposalTitle, { timeout: 30_000 });
+  await clickSweetAlertConfirmIfVisible(page, 500);
+  const tableBody = page.locator(`${budgetChangeTableSelector} tbody`).first();
+  if (!(await tableBody.getByText(proposalTitle).first().isVisible().catch(() => false))) {
+    const refreshButton = page.getByRole('button', { name: /refresh/i });
+    if (await refreshButton.isVisible().catch(() => false)) {
+      const retryPromise = waitForProposalListResponse(page, proposalTitle);
+      await refreshButton.click();
+      const retryResponse = await retryPromise;
+      expect(retryResponse.ok(), 'expected budgetchange proposal list refresh request to succeed').toBeTruthy();
+      await clickSweetAlertConfirmIfVisible(page, 500);
+    }
+  }
+
+  await expect(tableBody).toContainText(proposalTitle, { timeout: 30_000 });
+  await expect(page.locator('.swal2-container')).toBeHidden({ timeout: 5_000 }).catch(async () => {
+    await clickSweetAlertConfirmIfVisible(page, 1_000);
+  });
 
   return row;
 }
@@ -272,13 +306,18 @@ export async function openBudgetChangeProposalFromNotification(
   await clickSweetAlertConfirmIfVisible(page);
   await openGlobalAppNotification(page, 'budgetchange', notification);
   const targetPath = notification.url ? normalizePath(new URL(notification.url, 'https://localhost').pathname) : '/budgetchange/view-proposal';
-  await page.waitForURL(
+  await expect(page).toHaveURL(
     (url) =>
       normalizePath(url.pathname) === targetPath &&
       url.searchParams.get('id') === String(notification.proposal_id),
     { timeout: 30_000 }
   );
   await expect(page.locator('body')).toContainText('Budget Change', { timeout: 30_000 });
+  if (targetPath === '/budgetchange/view-proposal') {
+    await expect(page.locator('html')).toHaveAttribute('data-budgetchange-view-ready', 'true');
+  } else if (targetPath === '/budgetchange/edit') {
+    await expect(page.locator('#budget-change-form')).toHaveAttribute('data-ready', 'true');
+  }
 
   return notification;
 }
@@ -302,8 +341,7 @@ export async function submitBudgetChangeApprovalAction(
   }
 
   if (normalActionCount === 0 && managerActionCount === 0) {
-    await submitBudgetChangeApprovalActionViaApi(page, action, comment);
-    return;
+    throw new Error(`Missing visible approval controls for ${action}: ${page.url()}`);
   }
 
   const isNormalAction = normalActionCount > 0;
@@ -312,12 +350,9 @@ export async function submitBudgetChangeApprovalAction(
   const endpoint = isNormalAction ? '/budgetchange/api/add-status' : '/budgetchange/api/manager-action';
 
   await expect(actionInput).toBeAttached({ timeout: 30_000 });
-  await actionInput.evaluate((element) => {
-    const radio = element as HTMLInputElement;
-    radio.checked = true;
-    radio.dispatchEvent(new Event('input', { bubbles: true }));
-    radio.dispatchEvent(new Event('change', { bubbles: true }));
-  });
+  const radioId = await actionInput.getAttribute('id');
+  if (radioId) await page.locator(`label[for="${radioId}"]`).last().click();
+  else await actionInput.check();
 
   if (await commentInput.count()) {
     await commentInput.fill(comment);
@@ -330,51 +365,17 @@ export async function submitBudgetChangeApprovalAction(
     { timeout: 60_000 }
   );
 
-  await page.getByRole('button', { name: /submit decision/i }).last().click();
-  await clickSweetAlertConfirmIfVisible(page);
-
-  const response = await responsePromise;
+  const [response] = await Promise.all([
+    responsePromise,
+    (async () => {
+      await page.getByRole('button', { name: /submit decision/i }).last().click();
+      await clickSweetAlertConfirmIfVisible(page);
+    })()
+  ]);
   expect(response.ok(), `expected ${action} action to succeed, got HTTP ${response.status()}`).toBeTruthy();
 
   await clickSweetAlertConfirmIfVisible(page);
   await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => undefined);
-}
-
-async function submitBudgetChangeApprovalActionViaApi(
-  page: Page,
-  action: BudgetChangeAction,
-  comment: string
-): Promise<void> {
-  const proposalId = getProposalIdFromUrl(page.url());
-  const proposalTitle = await getCurrentProposalTitle(page);
-  const row = await getBudgetChangeProposalFromListApi(page, proposalTitle);
-  const html = await page.content();
-  const pendingStatus = row.statuses.find((status) => status.status === 'WAPPR') ?? row.statuses[0];
-
-  const response = await page.request.post(`/budgetchange/api/add-status?id=${proposalId}`, {
-    data: {
-      status: action,
-      step_approval_id: pendingStatus.step,
-      comment,
-      applicant_email: extractJsStringValue(html, 'applicant_email') ?? '',
-      applicant_name: extractJsStringValue(html, 'applicant_name') ?? row.applicant?.name ?? '',
-      ref_number: row.ref_number,
-      proposal_title: proposalTitle,
-      approver: extractJsStringValue(html, 'approver') ?? pendingStatus.approval_by ?? '',
-      other_dept_coas: extractJsStringValue(html, 'other_dept_coas') ?? '[]',
-      opt_total_difference: String(row.optimization_other_dept_amount ?? 0),
-      currency: row.proposal_type === 'reimbursable' ? 'USD' : 'IDR',
-      rap_coas: extractJsStringValue(html, 'rap_coas') ?? '[]',
-      rap_total_difference: String(row.request_applicant_amount ?? 0)
-    }
-  });
-
-  const responseBody = await response.text();
-  expect(
-    response.ok(),
-    `expected ${action} API fallback to succeed, got HTTP ${response.status()} with body ${responseBody}`
-  ).toBeTruthy();
-  await gotoWithRetries(page, budgetChangePath);
 }
 
 export async function assertBudgetChangeNotification(
@@ -382,17 +383,13 @@ export async function assertBudgetChangeNotification(
   matcher: NotificationMatcher,
   timeoutMs = 30_000
 ): Promise<BudgetChangeNotification> {
-  const userId = await getCurrentBudgetChangeUserId(page);
   const deadline = Date.now() + timeoutMs;
   let lastNotifications: BudgetChangeNotification[] = [];
 
   while (Date.now() < deadline) {
-    const response = await page.request.get(`/budgetchange/notifications?user_id=${userId}&limit=20`);
-    expect(response.ok(), 'expected budgetchange notifications request to succeed').toBeTruthy();
-    const payload = await response.json();
-    lastNotifications = payload.notifications ?? [];
+    lastNotifications = await getBudgetChangeNotifications(page);
 
-    const match = lastNotifications.find((notification) => notificationMatches(notification, matcher));
+    const match = lastNotifications.filter((notification) => notificationMatches(notification, matcher)).sort((a,b)=>b.id-a.id)[0];
     if (match) {
       await assertNotificationVisibleInBell(page, match);
       return match;
@@ -412,10 +409,14 @@ export async function getBudgetChangeNotifications(
   limit = 50
 ): Promise<BudgetChangeNotification[]> {
   const userId = await getCurrentBudgetChangeUserId(page);
-  const response = await page.request.get(`/budgetchange/notifications?user_id=${userId}&limit=${limit}`);
-  expect(response.ok(), 'expected budgetchange notifications request to succeed').toBeTruthy();
-  const payload = await response.json();
-  return payload.notifications ?? [];
+  const all: BudgetChangeNotification[] = [];
+  for (let pageNumber = 1; ; pageNumber++) {
+    const response = await page.request.get(`/budgetchange/notifications?user_id=${userId}&page=${pageNumber}&per_page=100`);
+    expect(response.ok()).toBeTruthy();
+    const payload = await response.json();
+    all.push(...(payload.notifications ?? []));
+    if (!payload.pagination?.has_next) return all;
+  }
 }
 
 export async function assertBudgetChangeNotificationReadState(
@@ -429,7 +430,7 @@ export async function assertBudgetChangeNotificationReadState(
 
   while (Date.now() < deadline) {
     lastNotifications = await getBudgetChangeNotifications(page);
-    const match = lastNotifications.find((notification) => notificationMatches(notification, matcher));
+    const match = lastNotifications.filter((notification) => notificationMatches(notification, matcher)).sort((a,b)=>b.id-a.id)[0];
 
     if (match?.is_read === expectedRead) {
       return match;
@@ -444,49 +445,76 @@ export async function assertBudgetChangeNotificationReadState(
   );
 }
 
-export async function createOrReuseBudgetChangeDelegation(
+export async function createBudgetChangeDelegation(
   page: Page,
   options: DelegationOptions
-): Promise<void> {
+): Promise<number> {
   const startDate = options.startDate ?? todayAsBudgetChangeDate();
   const endDate = options.endDate ?? offsetBudgetChangeDate(1);
   const reason = options.reason ?? `E2E delegation for ${options.delegateeName}`;
-  const existing = await getActiveDelegationByDelegatee(page, options.delegateeName);
+  const existingResponse = await page.request.get('/budgetchange/api/get-delegation-data?status=active');
+  expect(existingResponse.ok()).toBeTruthy();
+  const existingPayload = await existingResponse.json();
+  const existing = (existingPayload.data ?? []).length > 0;
 
   if (existing) {
-    return;
+    throw new Error('An existing active delegation conflicts with this test. Use isolated test accounts.');
   }
 
   await gotoWithRetries(page, `${budgetChangePath}/delegate-approval/form`);
   await expect(page.locator('#approver')).toBeVisible({ timeout: 30_000 });
 
-  const delegateeOption = await getSelectOptionByLabel(page.locator('#approver'), options.delegateeName);
-  await page.locator('#approver').selectOption(delegateeOption.value, { force: true });
+  const delegateeOption = options.delegateeId ? {value:String(options.delegateeId)} : await getSelectOptionByLabel(page.locator('#approver'), options.delegateeName);
+  await page.locator('#approver').selectOption(delegateeOption.value);
 
-  const dateRange = `${startDate} to ${endDate}`;
-  await page.locator('#delegation_time').evaluate((element, value) => {
-    const input = element as HTMLInputElement;
-    input.value = value;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  }, dateRange);
+  await page.locator('#delegation_time').click();
+  for (const date of [startDate, endDate]) {
+    const label = new Date(`${date}T12:00:00`).toLocaleDateString('en-US', {month:'long',day:'numeric',year:'numeric'});
+    await page.locator('.flatpickr-calendar.open').locator(`.flatpickr-day[aria-label="${label}"]:not(.flatpickr-disabled)`).first().click();
+  }
   await page.locator('#reason').fill(reason);
 
-  const responsePromise = page.waitForResponse(
-    (response) =>
-      normalizePath(new URL(response.url()).pathname) === '/budgetchange/api/delegate-approval/store' &&
-      response.request().method() === 'POST',
-    { timeout: 60_000 }
-  );
+  try {
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        normalizePath(new URL(response.url()).pathname) === '/budgetchange/api/delegate-approval/store' &&
+        response.request().method() === 'POST',
+      { timeout: 60_000 }
+    );
 
-  await page.getByRole('button', { name: /^submit$/i }).click();
-  const response = await responsePromise;
-  expect(response.ok(), `expected delegation create to succeed, got HTTP ${response.status()}`).toBeTruthy();
-  const payload = await response.json();
-  expect(payload.success, `expected delegation create success payload, got ${JSON.stringify(payload)}`).toBeTruthy();
+    const [response] = await Promise.all([responsePromise, page.getByRole('button', { name: /^submit$/i }).click()]);
+    expect(response.ok(), `expected delegation create to succeed, got HTTP ${response.status()}`).toBeTruthy();
+    const payload = await response.json();
+    expect(payload.success, `expected delegation create success payload, got ${JSON.stringify(payload)}`).toBeTruthy();
 
-  await clickSweetAlertConfirmIfVisible(page);
-  await page.waitForURL((url) => normalizePath(url.pathname) === '/budgetchange/delegate-approval', { timeout: 30_000 }).catch(() => undefined);
+    await clickSweetAlertConfirmIfVisible(page);
+    await page.waitForURL((url) => normalizePath(url.pathname) === '/budgetchange/delegate-approval', { timeout: 30_000, waitUntil: 'domcontentloaded' });
+    expect(typeof payload.data?.id, 'Delegation create returns its owned ID').toBe('number');
+    return payload.data.id;
+  } catch (error) {
+    // A request can fail after the server committed the assignment. Clean up
+    // only the uniquely tagged record belonging to this test and delegatee.
+    try {
+      const result = await page.request.get('/budgetchange/api/get-delegation-data?status=active', { timeout: 10_000 });
+      expect(result.ok()).toBeTruthy();
+      const payload = await result.json();
+      for (const item of payload.data ?? []) {
+        if (item.reason === reason && String(item.delegatee_user_id) === delegateeOption.value) {
+          await expireBudgetChangeDelegation(page, item.id);
+        }
+      }
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'Delegation creation and owned-record cleanup failed');
+    }
+    throw error;
+  }
+}
+
+export async function expireBudgetChangeDelegation(page: Page, id: number): Promise<void> {
+  const response = await page.request.put(`/budgetchange/api/delegate-approval/update/${id}`, {
+    data: { start_date: '2000-01-01', end_date: '2000-01-02' }, timeout: 10_000
+  });
+  expect(response.ok(), 'Expire only the delegation owned by this test').toBeTruthy();
 }
 
 export async function closeBudgetChangeProposal(
@@ -494,36 +522,14 @@ export async function closeBudgetChangeProposal(
   proposalTitle: string,
   proposalId?: number
 ): Promise<void> {
-  const rowData = await assertBudgetChangeVisibleInList(page, proposalTitle);
-  const effectiveProposalId = proposalId ?? rowData.id;
-
-  try {
-    await clickSweetAlertConfirmIfVisible(page);
-    const row = page.locator(`${budgetChangeTableSelector} tbody tr`).filter({ hasText: proposalTitle }).first();
-    const closeButton = row.locator('button[onclick*="closeProposal"]').first();
-    await expect(closeButton).toBeVisible({ timeout: 30_000 });
-
-    const responsePromise = page.waitForResponse(
-      (response) =>
-        normalizePath(new URL(response.url()).pathname) === '/budgetchange/api/close-proposal' &&
-        response.request().method() === 'POST',
-      { timeout: 60_000 }
-    );
-
-    await closeButton.click();
-    await page.getByRole('button', { name: /yes,\s*close/i }).click();
-
-    const response = await responsePromise;
-    expect(response.ok(), `expected close proposal to succeed, got HTTP ${response.status()}`).toBeTruthy();
-    await clickSweetAlertConfirmIfVisible(page);
-    return;
-  } catch {
-    const response = await page.request.post('/budgetchange/api/close-proposal', {
-      data: { id: effectiveProposalId }
-    });
-    expect(response.ok(), `expected close proposal API fallback to succeed, got HTTP ${response.status()}`).toBeTruthy();
-    await gotoWithRetries(page, budgetChangePath);
-  }
+  const closeButton = page.getByRole('button', { name: 'Close Proposal', exact: true });
+  await expect(closeButton).toBeVisible();
+  const responsePromise = page.waitForResponse(r => new URL(r.url()).pathname === '/budgetchange/api/close-proposal' && r.request().method() === 'POST');
+  await closeButton.click();
+  await page.getByRole('button', { name: /yes,\s*close/i }).click();
+  const response = await responsePromise;
+  expect(response.ok(), await response.text()).toBeTruthy();
+  await clickSweetAlertConfirmIfVisible(page);
 }
 
 export function uniqueBudgetChangeTitle(flowId: number): string {
@@ -533,11 +539,12 @@ export function uniqueBudgetChangeTitle(flowId: number): string {
   return `E2E BC Flow ${flowId} ${timestamp} ${randomSuffix}`;
 }
 
-async function fillBudgetChangeForm(
+export async function fillBudgetChangeForm(
   page: Page,
   scenario: BudgetChangeCreateScenario,
   proposalTitle: string
 ): Promise<void> {
+  await expect(page.locator('#budget-change-form')).toHaveAttribute('data-ready', 'true');
   await page.locator('input[name="title"]').fill(proposalTitle);
   await chooseProposalType(page, scenario.proposalType);
   await chooseCategory(page, scenario.category);
@@ -548,10 +555,12 @@ async function fillBudgetChangeForm(
 
   await page.locator('#reason').fill(`${proposalTitle} generated by budgetchange E2E.`);
 
-  const difference = scenario.newAmount - scenario.originalAmount;
-  await setTextContent(page.locator('#overall-company-amount'), String(difference));
-  await setTextContent(page.locator('#request-applicant-amount'), String(difference));
-  await setTextContent(page.locator('#optimization-other-department-amount'), '0');
+  await expect.poll(async()=>Number((await page.locator('#overall-company-amount').innerText()).replace(/[^0-9-]/g,''))).toBe(Math.abs(scenario.newAmount-scenario.originalAmount));
+  if (scenario.expectedBodWarning !== undefined) {
+    const warning = page.locator('.bod-resolution-warning');
+    if (scenario.expectedBodWarning) await expect(warning).toBeVisible();
+    else await expect(warning).toBeHidden();
+  }
 }
 
 async function chooseProposalType(page: Page, proposalType?: BudgetChangeCreateScenario['proposalType']): Promise<void> {
@@ -559,10 +568,10 @@ async function chooseProposalType(page: Page, proposalType?: BudgetChangeCreateS
     return;
   }
 
-  const radioId = proposalType === 'reimbursable' ? '#reimbursable' : '#non-reimbursable';
-  const radio = page.locator(radioId);
+  const radio = page.locator(`input[name="proposal_type"][type="radio"][value="${proposalType}"]`);
 
-  if ((await radio.count()) === 0 || !(await radio.isVisible().catch(() => false))) {
+  if ((await radio.count()) === 0 || !(await radio.isVisible())) {
+    await expect(page.locator('input[name="proposal_type"][type="hidden"]:enabled')).toHaveValue(proposalType);
     return;
   }
 
@@ -576,26 +585,24 @@ async function chooseCategory(page: Page, category: BudgetChangeCategory): Promi
 }
 
 async function fillRequestApplicantRow(row: Locator, scenario: BudgetChangeCreateScenario): Promise<void> {
+  if (scenario.category === 'Increase or Decrease in the Company Budget') {
+    await chooseSelectOption(row.locator('select[name="rap_company_type"]'), {
+      value: scenario.newAmount < scenario.originalAmount ? 'decrease' : 'increase'
+    });
+  }
   const coa = await chooseSelectOption(row.locator('select[name="rap_chart_of_account"]'), {
     company: scenario.coaCompany
   });
-  await setInputValue(row.locator('input[name="rap_description"]'), coa.description || coa.label || 'E2E COA');
+  await expect(row.locator('input[name="rap_description"]')).not.toHaveValue('');
 
   await chooseSelectOption(row.locator('select[name="rap_department"]'));
-  await chooseSelectOption(row.locator('select[name="rap_original_budget_year"]'), { value: '2027' });
-  await chooseSelectOption(row.locator('select[name="rap_new_budget_year"]'), { value: '2027' });
+  await chooseSelectOption(row.locator('select[name="rap_original_budget_year"]'), { value: String(new Date().getMonth() < 3 ? new Date().getFullYear() - 1 : new Date().getFullYear()) });
+  await chooseSelectOption(row.locator('select[name="rap_new_budget_year"]'), { value: String(new Date().getMonth() < 3 ? new Date().getFullYear() - 1 : new Date().getFullYear()) });
 
   await setInputValue(row.locator('input[name="rap_original_budget_amount"]'), String(scenario.originalAmount));
   await setInputValue(row.locator('input[name="rap_new_budget_amount"]'), String(scenario.newAmount));
 
-  const difference = scenario.newAmount - scenario.originalAmount;
-  await row.locator('input[name="rap_difference"]').evaluate((element, value) => {
-    const input = element as HTMLInputElement;
-    input.value = String(value);
-    input.dataset.difference = String(value);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  }, difference);
+
 }
 
 async function chooseSelectOption(
@@ -603,6 +610,12 @@ async function chooseSelectOption(
   preferred: { company?: 'BJS' | 'BJP'; value?: string } = {}
 ): Promise<{ value: string; label: string; description: string }> {
   await expect(select).toBeAttached({ timeout: 30_000 });
+  if (await select.isDisabled()) {
+    await expect(select).not.toHaveValue('');
+    if (preferred.value) await expect(select).toHaveValue(preferred.value);
+    const selected = select.locator('option:checked');
+    return {value:await select.inputValue(), label:await selected.innerText(), description:await selected.getAttribute('data-description') ?? ''};
+  }
   const options = await select.locator('option').evaluateAll((rawOptions) =>
     rawOptions.map((option) => ({
       value: (option as HTMLOptionElement).value,
@@ -614,17 +627,26 @@ async function chooseSelectOption(
   );
 
   const selectable = options.filter((option) => option.value && !option.disabled);
-  const option =
-    selectable.find((candidate) => preferred.value && candidate.value === preferred.value) ??
-    selectable.find((candidate) => preferred.company && candidate.company === preferred.company) ??
-    selectable[0];
+  const option = preferred.value
+    ? selectable.find(candidate => candidate.value === preferred.value)
+    : preferred.company
+      ? selectable.find(candidate => candidate.company === preferred.company)
+      : selectable[0];
 
   if (!option) {
     throw new Error('No selectable option was available.');
   }
 
-  await select.selectOption(option.value, { force: true });
-  await select.dispatchEvent('change');
+  if (await select.isVisible()) {
+    await select.selectOption(option.value);
+  } else {
+    const widget = select.locator('xpath=following-sibling::span[contains(@class,"select2")]');
+    await widget.locator('.select2-selection').click();
+    const search = select.page().locator('.select2-container--open input.select2-search__field');
+    if (await search.isVisible()) await search.fill(option.label);
+    await select.page().getByRole('option', {name:option.label, exact:true}).click();
+  }
+  await expect(select).toHaveValue(option.value);
 
   return {
     value: option.value,
@@ -635,31 +657,21 @@ async function chooseSelectOption(
 
 async function setInputValue(input: Locator, value: string): Promise<void> {
   await expect(input).toBeAttached({ timeout: 30_000 });
-  await input.evaluate((element, nextValue) => {
-    const htmlInput = element as HTMLInputElement;
-    htmlInput.value = nextValue;
-    htmlInput.dispatchEvent(new Event('input', { bubbles: true }));
-    htmlInput.dispatchEvent(new Event('change', { bubbles: true }));
-    htmlInput.dispatchEvent(new Event('blur', { bubbles: true }));
-  }, value);
-}
-
-async function setTextContent(locator: Locator, value: string): Promise<void> {
-  await locator.evaluate((element, nextValue) => {
-    element.textContent = nextValue;
-    element.dispatchEvent(new Event('input', { bubbles: true }));
-    element.dispatchEvent(new Event('change', { bubbles: true }));
-  }, value);
+  if (await input.getAttribute('readonly') !== null || await input.isDisabled()) {
+    await expect.poll(async()=>Number((await input.inputValue()).replace(/[^0-9-]/g,''))).toBe(Number(value));
+    return;
+  }
+  await input.fill(value);
+  await input.press('Tab');
 }
 
 async function setRadioValue(radio: Locator): Promise<void> {
-  await radio.evaluate((element) => {
-    const input = element as HTMLInputElement;
-    input.checked = true;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    input.dispatchEvent(new Event('click', { bubbles: true }));
-  });
+  if (await radio.isChecked()) return;
+  const id = await radio.getAttribute('id');
+  const label = id ? radio.page().locator(`label[for="${id}"]`) : radio.locator('xpath=ancestor::label[1]');
+  if (await label.count()) await label.click();
+  else await radio.check();
+  await expect(radio).toBeChecked();
 }
 
 async function ensureBudgetChangeList(page: Page): Promise<void> {
@@ -667,21 +679,23 @@ async function ensureBudgetChangeList(page: Page): Promise<void> {
     await gotoWithRetries(page, budgetChangePath);
   }
 
-  await expect(page.locator(budgetChangeTableSelector).first()).toBeVisible({ timeout: 30_000 });
+  const table = page.locator(budgetChangeTableSelector).first();
+  await expect(table).toBeVisible({ timeout: 30_000 });
+  await expect(table.locator('tbody .animate-pulse')).toHaveCount(0, { timeout: 30_000 });
 }
 
-async function waitForBudgetChangeTable(page: Page, timeoutMs: number): Promise<boolean> {
-  return expect(page.locator(budgetChangeTableSelector).first())
-    .toBeVisible({ timeout: timeoutMs })
-    .then(() => true)
-    .catch(() => false);
-}
-
-function waitForProposalListResponse(page: Page): Promise<Response> {
+function waitForProposalListResponse(page: Page, expectedTitle?: string): Promise<Response> {
   return page.waitForResponse(
-    (response) =>
-      normalizePath(new URL(response.url()).pathname) === '/budgetchange/api/get-proposal-list' &&
-      response.request().method() === 'GET',
+    (response) => {
+      const url = new URL(response.url());
+      if (normalizePath(url.pathname) !== '/budgetchange/api/get-proposal-list' || response.request().method() !== 'GET') {
+        return false;
+      }
+      if (expectedTitle !== undefined) {
+        return url.searchParams.get('title') === expectedTitle;
+      }
+      return true;
+    },
     { timeout: 60_000 }
   );
 }
@@ -740,14 +754,6 @@ function getEffectiveStatusEntry(
   approval_by: string | null;
   approver_name: string | null;
 } {
-  const matchedStatus = expectedStatus
-    ? row.statuses.find((status) => status.status === expectedStatus)
-    : undefined;
-
-  if (matchedStatus) {
-    return matchedStatus;
-  }
-
   if (row.current_status) {
     return {
       status: row.current_status.status,
@@ -765,32 +771,11 @@ function getEffectiveStatusEntry(
   };
 }
 
-async function getCurrentBudgetChangeUserId(page: Page): Promise<number> {
+export async function getCurrentBudgetChangeUserId(page: Page): Promise<number> {
   await ensureBudgetChangeList(page);
-  const rawUserId = await page.evaluate(() => {
-    const html = document.documentElement.innerHTML;
-    const patterns = [
-      /userId\s*=\s*["'](\d+)["']/,
-      /user_id\s*=\s*["'](\d+)["']/,
-      /user_id["']?\s*:\s*["'](\d+)["']/,
-      /user_id["']?\s*==\s*["'](\d+)["']/
-    ];
-
-    for (const pattern of patterns) {
-      const match = html.match(pattern);
-      if (match?.[1]) {
-        return match[1];
-      }
-    }
-
-    return null;
-  });
-
-  if (!rawUserId || !/^\d+$/.test(rawUserId)) {
-    throw new Error('Could not determine current Budget Change user id from page.');
-  }
-
-  return Number(rawUserId);
+  const raw = await page.locator('#bcTable').getAttribute('data-budgetchange-user-id');
+  if (!raw || !/^\d+$/.test(raw)) throw new Error('Missing Budget Change actor ID on proposal list.');
+  return Number(raw);
 }
 
 async function assertNotificationVisibleInBell(page: Page, notification: BudgetChangeNotification): Promise<void> {
@@ -813,22 +798,6 @@ function notificationMatches(notification: BudgetChangeNotification, matcher: No
   }
 
   return true;
-}
-
-async function getActiveDelegationByDelegatee(
-  page: Page,
-  delegateeName: string
-): Promise<{ id: number } | null> {
-  const response = await page.request.get('/budgetchange/api/get-delegation-data?status=active');
-  expect(response.ok(), 'expected delegation list request to succeed').toBeTruthy();
-  const payload = await response.json();
-  const delegations = payload.data ?? [];
-
-  const match = delegations.find(
-    (delegation: { id: number; delegatee?: { name?: string } }) => delegation.delegatee?.name === delegateeName
-  );
-
-  return match ?? null;
 }
 
 async function getSelectOptionByLabel(
@@ -858,45 +827,16 @@ function textMatches(value: string, matcher: string | RegExp): boolean {
   return matcher.test(value);
 }
 
-async function clickSweetAlertConfirmIfVisible(page: Page): Promise<void> {
+async function clickSweetAlertConfirmIfVisible(page: Page, timeoutMs = 10_000): Promise<void> {
   const confirmButton = page.locator('.swal2-confirm').last();
 
-  if (await confirmButton.isVisible({ timeout: 10_000 }).catch(() => false)) {
-    await confirmButton.click();
+  if (await confirmButton.isVisible({ timeout: timeoutMs }).catch(() => false)) {
+    await confirmButton.click({ noWaitAfter: true });
+    await page.locator('.swal2-container').waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => undefined);
   }
 }
 
-async function getCurrentProposalTitle(page: Page): Promise<string> {
-  const titleInput = page.locator('input[name="title"]').first();
-  if (await titleInput.count()) {
-    const value = await titleInput.inputValue().catch(() => '');
-    if (value) {
-      return value;
-    }
-  }
-
-  const html = await page.content();
-  return extractJsStringValue(html, 'proposal_title') ?? '';
-}
-
-function extractJsStringValue(html: string, key: string): string | null {
-  const pattern = new RegExp(`${key}:\\s*"([^"]*)"`);
-  const match = html.match(pattern);
-  return match ? match[1] : null;
-}
-
-function getProposalIdFromUrl(rawUrl: string): number {
-  const url = new URL(rawUrl);
-  const value = url.searchParams.get('id');
-
-  if (!value || !/^\d+$/.test(value)) {
-    throw new Error(`Could not determine proposal id from URL: ${rawUrl}`);
-  }
-
-  return Number(value);
-}
-
-async function gotoWithRetries(page: Page, path: string, attempts = 3): Promise<void> {
+export async function gotoWithRetries(page: Page, path: string, attempts = 3): Promise<void> {
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {

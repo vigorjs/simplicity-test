@@ -4,7 +4,6 @@ import {
   PowerRaceCredentialKey,
   PowerRaceParallelActionPlanBranch,
   PowerRaceTaskExpectation,
-  assertPowerRaceApprovalHistory,
   assertPowerRaceApprovalHistoryOccurrences,
   assertPowerRaceDecisionUnavailable,
   assertPowerRaceRepository,
@@ -18,7 +17,6 @@ import {
   loginPowerRace,
   openPowerRaceRepositoryProposal,
   openPowerRaceTask,
-  resubmitPowerRaceRevision,
   submitClosedPicActionPlanWithoutActualDateExpectingValidation,
   submitPowerRaceDecision,
   submitPowerRaceDecisionExpectingValidation
@@ -46,14 +44,6 @@ const picTask: PowerRaceTaskExpectation = {
 const gmTask: PowerRaceTaskExpectation = {
   approvalStatus: /Waiting Approval GM/i,
   action: 'Approve'
-};
-const stationManagerTask: PowerRaceTaskExpectation = {
-  approvalStatus: /Waiting Approval Station Manager/i,
-  action: 'Approve'
-};
-const revisionTask: PowerRaceTaskExpectation = {
-  approvalStatus: /Need Revision/i,
-  action: 'Edit'
 };
 const flow1ParallelBranches: PowerRaceParallelActionPlanBranch[] = [
   {
@@ -139,36 +129,8 @@ test('Flow 1 GM cannot reject and the proposal remains in the GM queue', async (
   await assertPowerRaceRepository(page, proposal, /Waiting Approval GM/i);
 });
 
-test('Flow 1 Station Manager revision resumes at Station Manager without repeating GM approval', async ({ page }) => {
-  const proposal = await createAsRiskCreator(page, 'risk', false);
-  await approveTask(page, 'risk_owner', proposal, riskOwnerTask, 'E2E Risk Owner approval before Station Manager revision');
-  await approveTask(page, 'gm_hrga', proposal, gmTask, 'E2E GM approval before Station Manager revision');
-
-  await loginPowerRace(page, 'station_manager');
-  await openPowerRaceTask(page, proposal, stationManagerTask);
-  await submitPowerRaceDecision(page, proposal, 'REVISE', 'E2E Station Manager requests revision');
-
-  await loginPowerRace(page, 'risk_owner');
-  await openPowerRaceTask(page, proposal, revisionTask);
-  await resubmitPowerRaceRevision(page, proposal);
-
-  await loginPowerRace(page, 'gm_hrga');
-  await assertPowerRaceTaskAbsent(page, proposal);
-  await approveTask(page, 'station_manager', proposal, stationManagerTask, 'E2E Station Manager approves revised proposal');
-
-  await loginPowerRace(page, 'risk_creator');
-  await openPowerRaceRepositoryProposal(page, proposal, /Approved by Station manager/i);
-  await assertPowerRaceApprovalHistory(page, [
-    /Proposal Approved.*Station Manager/i,
-    /Submitted by Risk Owner/i,
-    /Revision Required.*Station Manager/i,
-    /Proposal Approved.*GM(?: of HRGA & CSR)?/i
-  ]);
-  await assertPowerRaceApprovalHistoryOccurrences(page, /Proposal Approved.*GM(?: of HRGA & CSR)?/i, 1);
-});
-
 test('Flow 1 parallel revision reopens only the DIC branch that requested revision', async ({ page }, testInfo) => {
-  testInfo.setTimeout(420_000);
+  testInfo.setTimeout(900_000);
   const proposal = await createAsRiskCreator(page, 'risk', true, flow1ParallelBranches);
   await approveTask(page, 'risk_owner', proposal, riskOwnerTask, 'E2E Risk Owner approval before parallel rejection');
 

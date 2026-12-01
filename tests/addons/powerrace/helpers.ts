@@ -1,5 +1,10 @@
 import { ConsoleMessage, expect, Locator, Page, Request, Response } from '@playwright/test';
 import { getPowerRaceCredential } from '../../shared/credentials';
+import { loginAs, safeGoto } from '../../shared/auth';
+import {
+  PowerRaceNotification, PowerRaceNotificationMatcher, assertPowerRaceNotification,
+  assertPowerRaceOpenedNotificationCompleted, openPowerRaceNotification, assertPowerRaceNoPendingNotification
+} from './notifications';
 
 export type PowerRaceCredentialKey =
   | 'risk_owner'
@@ -52,6 +57,7 @@ export type CreatedPowerRaceProposal = {
 export type PowerRaceTaskExpectation = {
   approvalStatus: string | RegExp;
   action: PowerRaceTaskAction;
+  notification?: Omit<PowerRaceNotificationMatcher, 'proposalId'>;
 };
 
 export type PowerRaceActionPlanInput = {
@@ -95,54 +101,29 @@ const opportunityRegisterPath = '/powerrace/opportunity/report';
 const fiscalYearSettingsPath = '/powerrace/risk/settings/config';
 const fiscalYearAssessmentPath = '/powerrace/risk/fy-assessment';
 const tableSelector = '#riskTable';
+const taskNotifications = new WeakMap<Page, PowerRaceNotification>();
+const actors = new WeakMap<Page, PowerRaceCredentialKey>();
 
 export async function loginPowerRace(page: Page, key: PowerRaceCredentialKey): Promise<void> {
-  await page.evaluate(() => window.stop()).catch(() => undefined);
   await establishPowerRaceSession(page, key);
 }
 
 export async function establishPowerRaceSession(page: Page, key: PowerRaceCredentialKey): Promise<void> {
-  const credential = getPowerRaceCredential(key);
-  await page.context().clearCookies();
-
-  let response = await page.request.post('/auth', {
-    data: {
-      username: credential.username,
-      password: credential.password
-    }
-  });
-  let payload = await response.json().catch(() => ({})) as {
-    success?: boolean;
-    requires_domain?: boolean;
-    domains?: string[];
-    message?: string;
-  };
-
-  if (payload.requires_domain) {
-    const configuredDomain = payload.domains?.find(
-      (domain) => domain.toLowerCase() === credential.domain?.toLowerCase()
-    );
-    expect(
-      configuredDomain,
-      `expected configured domain ${credential.domain ?? 'none'} for ${credential.username}; ` +
-      `available domains: ${(payload.domains ?? []).join(', ')}`
-    ).toBeTruthy();
-
-    response = await page.request.post('/auth', {
-      data: {
-        username: credential.username,
-        password: credential.password,
-        domain: configuredDomain
-      }
-    });
-    payload = await response.json().catch(() => ({}));
+  // Flask writes its session cookie on shell responses too. Let the previous
+  // actor's requests finish before clearing cookies, otherwise a late response
+  // can restore that actor during the next login (/auth accepts existing sessions).
+  if (actors.has(page)) {
+    // Notification polling can keep the page permanently busy. Stop its
+    // requests and leave the page before clearing cookies in loginAs().
+    await page.evaluate(() => window.stop()).catch(() => undefined);
+    await page.goto('about:blank', { waitUntil: 'load' });
   }
-
-  expect(
-    response.ok() && payload.success === true,
-    `expected PowerRace session for ${credential.username}, got HTTP ${response.status()}: ${JSON.stringify(payload)}`
-  ).toBeTruthy();
-  await openPowerRaceHome(page);
+  taskNotifications.delete(page);
+  actors.set(page, key);
+  // Use the same session reset and browser login as PMS/Budget Change. API-only
+  // login can leave the browser on the previous actor's session during navigation.
+  await loginAs(page, getPowerRaceCredential(key), powerRaceRootPath);
+  await expect(page.locator('body')).toContainText(/PowerRACE/i, { timeout: 30_000 });
 }
 
 export async function openPowerRaceHome(page: Page): Promise<void> {
@@ -195,6 +176,7 @@ export async function createPowerRaceProposal(
   const status = options.status ?? 'submitted';
   const marker = options.marker ?? uniquePowerRaceMarker(options.type, options.withActionPlan, options.flow);
   await openPowerRaceMenu(page, 'Workspace', 'Submission', submissionPath, '/risk/category');
+  await ensurePowerRaceAssessmentReady(page);
   const form = page.locator('#riskForm');
   await expect(form).toBeVisible({ timeout: 30_000 });
 
@@ -320,6 +302,10 @@ export async function assertPowerRaceTask(
     if (await row.isVisible().catch(() => false)) {
       await expect(row).toContainText(expectation.approvalStatus, { timeout: 5_000 });
       await expect(row.locator(`[title="${expectation.action}"]`)).toBeVisible({ timeout: 5_000 });
+      const matcher = powerRaceTaskNotification(proposal.id, expectation);
+      if (matcher) {
+        taskNotifications.set(page, await assertPowerRaceNotification(page, matcher));
+      }
       return row;
     }
 
@@ -332,6 +318,59 @@ export async function assertPowerRaceTask(
     `PowerRace task ${proposal.code} did not appear with action ${expectation.action}. ` +
     `Last table content: ${lastTableText}`
   );
+}
+
+function powerRaceTaskNotification(
+  proposalId: number,
+  expectation: PowerRaceTaskExpectation
+): PowerRaceNotificationMatcher | null {
+  if (expectation.notification) return { proposalId, ...expectation.notification };
+  switch (expectation.action) {
+    case 'FY Assessment':
+    case 'View & Submit':
+    case 'Duplicate':
+      // Rejection notifications go to the proposal creator/risk owner. The
+      // manager's Duplicate task is visible in Task but has no inbox item.
+      return null;
+    case 'Edit':
+      return { proposalId, action: 'REVISE', title: 'Risk Revision Requested:', needsAction: true };
+    case 'Fill':
+      return { proposalId, action: /^(WORK|REVISE)$/, title: /^Action Plan (Action Required|Revision Requested):/, needsAction: true };
+    case 'Approve': {
+      const status = String(expectation.approvalStatus);
+      if (status.includes('DIC Manager')) {
+        return { proposalId, action: /^(ASSIGN|APPROVAL)$/, title: /^(Request for Assignment|Action Plan Request For Approval):/, needsAction: true };
+      }
+      const message = status.includes('Risk Owner') ? /Department Manager/i
+        : status.includes('Deputy Station Manager 2') ? /approval as Deputy Station Manager 2\./i
+        : status.includes('Deputy Station Manager') ? /approval as Deputy Station Manager\./i
+        : status.includes('Station Manager') ? /approval as Station Manager\./i
+        : /approval as GM/i;
+      return { proposalId, action: 'APPROVAL', title: /^Request For Approval:/, message, needsAction: true };
+    }
+  }
+}
+
+export async function powerRaceActionPlanCard(page: Page, container: string, detail: string): Promise<Locator> {
+  const card = page.locator(`${container} > [data-ap-index]`).filter({
+    has: page.locator(`input[value=${JSON.stringify(detail)}]`)
+  });
+  await expect(card, `Action plan card ${detail}`).toHaveCount(1, { timeout: 30_000 });
+  await expect(card).toBeVisible();
+  return card;
+}
+
+export async function readPowerRaceActionPlan(page: Page, detail: string): Promise<Record<string, string>> {
+  const card = await powerRaceActionPlanCard(page, '#action-plans-view-container', detail);
+  return await card.locator('.form-group').evaluateAll(groups => Object.fromEntries(groups.map(group => {
+    const label = (group.querySelector('label')?.textContent ?? '').replace(/\*/g, '').trim();
+    const control = group.querySelector('input, select, textarea');
+    const value = control instanceof HTMLSelectElement
+      ? Array.from(control.selectedOptions).map(option => option.textContent?.trim()).join(', ')
+      : control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement
+        ? control.value : (group.textContent ?? '').replace(label, '').trim();
+    return [label, value];
+  })));
 }
 
 export async function assertPowerRaceTaskNavigation(page: Page): Promise<void> {
@@ -352,8 +391,11 @@ export async function assertPowerRaceTaskAbsent(
   await filterVisiblePowerRaceTable(page, proposal.code);
   await expect(
     taskRow(page, proposal.code),
-    `PowerRace task ${proposal.code} must not advance to this approver while another action-plan branch is pending`
+    `PowerRace task ${proposal.code} must not advance to this actor before their workflow stage`
   ).toHaveCount(0, { timeout: 10_000 });
+  await assertPowerRaceNoPendingNotification(page, {
+    proposalId: proposal.id, action: /^(ASSIGN|APPROVAL|WORK|REVISE)$/, needsAction: true
+  });
 }
 
 export async function assertPowerRaceTaskActionAbsent(
@@ -400,14 +442,17 @@ export async function readPowerRaceFiscalYearStartMonth(page: Page): Promise<num
       response.request().method() === 'GET' &&
       normalizePath(new URL(response.url()).pathname).endsWith('/api/v1/settings/fy_starting_month'),
     { timeout: 30_000 }
-  ).catch(() => undefined);
+  );
 
-  await page.goto(toPowerRaceUrl(fiscalYearSettingsPath), { waitUntil: 'domcontentloaded' });
-  await settingResponsePromise;
+  await safeGoto(page, toPowerRaceUrl(fiscalYearSettingsPath));
+  const response = await settingResponsePromise;
+  const payload = await assertSuccessfulJsonResponse(response, 'PowerRace fiscal year start month fetch');
+  const month = Number(payload.data?.value);
+  expect(Number.isInteger(month) && month >= 1 && month <= 12,
+    'Fiscal year start month returned by the API must be valid').toBe(true);
   const select = page.locator('#fyStartingMonth');
-  await expect(select).toBeAttached({ timeout: 30_000 });
-  await expect.poll(async () => await select.inputValue(), { timeout: 30_000 }).toMatch(/^(?:[1-9]|1[0-2])$/);
-  return Number(await select.inputValue());
+  await expect(select).toHaveValue(String(month), { timeout: 30_000 });
+  return month;
 }
 
 export async function updatePowerRaceFiscalYearStartMonth(page: Page, month: number): Promise<void> {
@@ -568,26 +613,56 @@ export async function openPowerRaceTask(
   expectation: PowerRaceTaskExpectation
 ): Promise<void> {
   const row = await assertPowerRaceTask(page, proposal, expectation);
-  const action = row.locator(`[title="${expectation.action}"]`);
-  const href = await action.getAttribute('href');
-  expect(href, `expected ${expectation.action} task link for ${proposal.code}`).toBeTruthy();
-
-  await page.goto(toPowerRaceUrl(href!), { timeout: 90_000, waitUntil: 'commit' });
+  if (powerRaceTaskNotification(proposal.id, expectation)) {
+    const notification = taskNotifications.get(page)!;
+    const expectedPath = expectation.action === 'Fill' ? '/powerrace/risk/pic-fill'
+      : expectation.action === 'Edit' ? '/powerrace/risk/edit' : '/powerrace/risk/view';
+    await openPowerRaceNotification(page, notification, expectedPath);
+  } else {
+    // FY Assessment / View & Submit do not emit workflow notifications.
+    const action = row.locator(`[title="${expectation.action}"]`);
+    const href = await action.getAttribute('href');
+    expect(href, `expected ${expectation.action} task link for ${proposal.code}`).toBeTruthy();
+    await page.goto(toPowerRaceUrl(href!), { timeout: 90_000, waitUntil: 'commit' });
+  }
 
   expect(Number(new URL(page.url()).searchParams.get('id'))).toBe(proposal.id);
+  if (expectation.action !== 'FY Assessment' && expectation.action !== 'View & Submit') {
+    const detailUrl = page.url();
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      // The edit page leaves its Risk Code label as '-'. Its consequence field
+      // is populated for both risks and opportunities when the detail loads.
+      const readyField = expectation.action === 'Edit'
+        ? page.locator('#riskForm input[name="consequence"]:visible')
+        : page.locator('#risk-code');
+      const loaded = await (expectation.action === 'Edit'
+        ? expect(readyField).toHaveValue(`${proposal.marker} impact`, { timeout: 25_000 })
+        : expect(readyField).toHaveText(proposal.code, { timeout: 25_000 }))
+        .then(() => true).catch(() => false);
+      if (loaded) break;
+      if (attempt === 3) {
+        throw new Error(`PowerRace detail ${proposal.code} did not load at ${detailUrl}`);
+      }
+      await safeGoto(page, detailUrl);
+    }
+  }
 }
 
 export async function ensureDicPicAssignment(
   page: Page,
   picUsername = 'prace.risk.applpic',
-  department = 'ACT'
+  department = 'ACT',
+  actionPlanDetail?: string
 ): Promise<void> {
   const pic = await resolvePowerRaceUser(page, department, picUsername);
-  const select = page.locator('select[id^="ap-pic-select-"]:not([disabled])').first();
+  const scope = actionPlanDetail
+    ? await powerRaceActionPlanCard(page, '#action-plans-view-container', actionPlanDetail)
+    : page.locator('#action-plans-view-container');
+  const select = scope.locator('select[id^="ap-pic-select-"]:not([disabled])').first();
   await expect(select).toBeAttached({ timeout: 30_000 });
   await selectValue(select, String(pic.id));
 
-  const targetDate = page.locator('input[id^="ap-target-date-"]:not([disabled])').first();
+  const targetDate = scope.locator('input[id^="ap-target-date-"]:not([disabled])').first();
   if (await targetDate.isVisible().catch(() => false)) {
     if (!(await targetDate.inputValue())) {
       await targetDate.fill(isoDate(30));
@@ -642,6 +717,7 @@ export async function submitPowerRaceDecision(
     (url) => normalizePath(url.pathname) === riskRegisterPath,
     { timeout: 30_000 }
   ).catch(() => undefined);
+  await assertPowerRaceOpenedNotificationCompleted(page, proposal.id);
 }
 
 export async function submitPowerRaceDecisionExpectingValidation(
@@ -686,10 +762,14 @@ export async function assertPowerRaceDecisionUnavailable(
 
 export async function fillAndSubmitPicActionPlan(
   page: Page,
-  proposal: CreatedPowerRaceProposal
+  proposal: CreatedPowerRaceProposal,
+  actionPlanDetail?: string
 ): Promise<void> {
-  const card = page.locator('#action-plans-pic-container .pic-card--editable').first();
+  const card = actionPlanDetail
+    ? await powerRaceActionPlanCard(page, '#action-plans-pic-container', actionPlanDetail)
+    : page.locator('#action-plans-pic-container .pic-card--editable').first();
   await expect(card).toBeVisible({ timeout: 30_000 });
+  await expect(card).toHaveClass(/pic-card--editable/);
   await selectValue(card.locator('select[name="impl_status"]'), 'Closed');
   await card.locator('input[name="completed_date"]').fill(isoDate(0));
   await card.locator('textarea[name="action_remarks"]').fill(`E2E completed action plan for ${proposal.code}`);
@@ -706,6 +786,7 @@ export async function fillAndSubmitPicActionPlan(
   await assertSuccessfulJsonResponse(response, `PIC action plan submission for ${proposal.code}`);
   await acknowledgeSweetAlert(page, /Action plan updated successfully/i);
   await page.waitForURL((url) => normalizePath(url.pathname) === taskPath, { timeout: 30_000 }).catch(() => undefined);
+  await assertPowerRaceOpenedNotificationCompleted(page, proposal.id);
 }
 
 export async function submitClosedPicActionPlanWithoutActualDateExpectingValidation(
@@ -794,12 +875,29 @@ export async function completeParallelDicPicBranches(
 
 export async function resubmitPowerRaceRevision(
   page: Page,
-  proposal: CreatedPowerRaceProposal
+  proposal: CreatedPowerRaceProposal,
+  addedActionPlan?: PowerRaceActionPlanInput & { detail: string }
 ): Promise<void> {
   const form = page.locator('#riskForm');
   await expect(form).toBeVisible({ timeout: 30_000 });
   const description = form.locator('input[name="description"]:visible');
   await description.fill(`${proposal.marker} revised`);
+  if (addedActionPlan) {
+    const rows = form.locator('.action-plan-row');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first().locator('input[name="action_plan_detail"]'))
+      .toHaveValue(`${proposal.marker} action plan 1`);
+    const count = await rows.count();
+    await form.locator('#add-action-plan-btn').click();
+    await expect(rows).toHaveCount(count + 1);
+    const row = rows.last();
+    await row.locator('input[name="action_plan_detail"]').fill(addedActionPlan.detail);
+    await row.locator('input[name="target_date"]').fill(isoDate(45));
+    await selectValue(row.locator('select[name="dic"]'), addedActionPlan.department);
+    // The edit form leaves PIC disabled for newly added action plans. Its DIC
+    // manager selects the PIC at the subsequent assignment step.
+    await expect(row.locator('select[name="pic"]')).toBeDisabled();
+  }
 
   const responsePromise = page.waitForResponse(
     (response) =>
@@ -813,6 +911,18 @@ export async function resubmitPowerRaceRevision(
   await assertSuccessfulJsonResponse(response, `revision resubmission for ${proposal.code}`);
   await acknowledgeSweetAlert(page, /Risk updated successfully/i);
   await page.waitForURL((url) => normalizePath(url.pathname) === riskRegisterPath, { timeout: 30_000 }).catch(() => undefined);
+  await assertPowerRaceOpenedNotificationCompleted(page, proposal.id);
+}
+
+export async function openPowerRaceCreatorRevision(page: Page, proposal: CreatedPowerRaceProposal): Promise<void> {
+  // The API notifies the creator for owner-manager revisions, while its task
+  // query only exposes the revision task to managers. Assert the creator's
+  // repository list and enter the editable proposal through the notification.
+  await assertPowerRaceRepository(page, proposal, /Need Revision/i);
+  const notification = await assertPowerRaceNotification(page, {
+    proposalId: proposal.id, action: 'REVISE', title: 'Risk Revision Requested:', needsAction: true
+  });
+  await openPowerRaceNotification(page, notification, '/powerrace/risk/edit');
 }
 
 export async function assertPowerRaceRepository(
@@ -829,6 +939,11 @@ export async function assertPowerRaceRepository(
   if (expectedStatus) {
     await expect(row).toContainText(expectedStatus);
   }
+  if (actors.get(page)?.startsWith('qaqc_')) {
+    await assertPowerRaceNotification(page, {
+      proposalId: proposal.id, action: 'INFO', title: 'Risk Under Review:', needsAction: false
+    });
+  }
   return row;
 }
 
@@ -838,6 +953,17 @@ export async function openPowerRaceRepositoryProposal(
   expectedStatus: string | RegExp
 ): Promise<void> {
   const row = await assertPowerRaceRepository(page, proposal, expectedStatus);
+  const status = String(expectedStatus);
+  const notificationAction = /Approved by Station/i.test(status) ? 'FULLY_APPROVED'
+    : /Re-assign DIC|REJECTED/i.test(status) ? 'REJECTED' : null;
+  if (notificationAction) {
+    const notification = await assertPowerRaceNotification(page, {
+      proposalId: proposal.id, action: notificationAction, needsAction: false,
+      title: notificationAction === 'FULLY_APPROVED' ? 'Risk Fully Approved:' : 'Risk Rejected:'
+    });
+    await openPowerRaceNotification(page, notification, '/powerrace/risk/view');
+    return;
+  }
   const view = row.locator('[title="View"]');
   await expect(view).toBeVisible();
   await Promise.all([
@@ -956,7 +1082,7 @@ async function openPowerRaceMenu(
       ).catch(() => undefined)
     : Promise.resolve(undefined);
 
-  await page.goto(toPowerRaceUrl(expectedPath), { timeout: 90_000, waitUntil: 'commit' });
+  await safeGoto(page, toPowerRaceUrl(expectedPath), { timeout: 90_000, waitUntil: 'domcontentloaded' });
   await responsePromise;
   await expect(page.locator(expectedPath === submissionPath ? '#riskForm' : tableSelector)).toBeVisible({ timeout: 30_000 });
 }
@@ -1064,6 +1190,23 @@ async function enableHiddenToggle(toggle: Locator): Promise<void> {
   await expect(toggle).toBeChecked();
 }
 
+async function ensurePowerRaceAssessmentReady(page: Page): Promise<void> {
+  // A failed Select2 resource prevents create.js from binding the assessment
+  // change handlers, while the form itself remains visible. Reload that page
+  // before entering data so the calculated Action Plan field is meaningful.
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await page.waitForLoadState('load');
+    const ready = await page.evaluate(() => {
+      const jq = (window as any).jQuery;
+      const amount = document.querySelector('select[name="estimated_amount"]');
+      return Boolean(jq?.fn?.select2 && amount && jq._data(amount, 'events')?.change?.length);
+    });
+    if (ready) return;
+    if (attempt < 3) await safeGoto(page, toPowerRaceUrl(submissionPath));
+  }
+  throw new Error('PowerRace submission form did not bind its assessment calculations after three loads.');
+}
+
 async function configureAssessment(
   form: Locator,
   type: PowerRaceProposalType,
@@ -1112,11 +1255,16 @@ async function fillActionPlans(
     const row = rows.nth(index);
     await row.locator('input[name="action_plan_detail"]').fill(`${marker} action plan ${index + 1}`);
     await row.locator('input[name="target_date"]').fill(isoDate(30 + index));
-    await selectValue(row.locator('select[name="dic"]'), actionPlan.department);
-
     const pic = await resolvePowerRaceUser(page, actionPlan.department, actionPlan.picUsername);
+    const dicSelect = row.locator('select[name="dic"]');
     const picSelect = row.locator('select[name="pic"]');
-    await expect.poll(async () => await optionValues(picSelect), { timeout: 15_000 }).toContain(String(pic.id));
+    let picLoaded = false;
+    for (let attempt = 1; attempt <= 3 && !picLoaded; attempt += 1) {
+      await selectValue(dicSelect, actionPlan.department);
+      picLoaded = await expect.poll(async () => await optionValues(picSelect), { timeout: 15_000 })
+        .toContain(String(pic.id)).then(() => true).catch(() => false);
+    }
+    expect(picLoaded, `PIC ${actionPlan.picUsername} must load after choosing DIC ${actionPlan.department}`).toBe(true);
     await selectValue(picSelect, String(pic.id));
   }
 
@@ -1149,10 +1297,34 @@ async function resolvePowerRaceUser(
 }
 
 async function filterVisiblePowerRaceTable(page: Page, code: string): Promise<void> {
-  await expect.poll(
-    async () => await page.evaluate(() => typeof (window as any).openFilterModal === 'function'),
-    { timeout: 30_000 }
-  ).toBeTruthy();
+  const tableUrl = page.url();
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await page.waitForLoadState('load', { timeout: 30_000 }).catch(() => undefined);
+    const scriptReady = await expect.poll(
+      async () => await page.evaluate(() =>
+        typeof (window as any).openFilterModal === 'function' &&
+        typeof (window as any).applyFilter === 'function'),
+      { timeout: 20_000 }
+    ).toBeTruthy().then(() => true).catch(() => false);
+    const dataReady = scriptReady && await expect(
+      page.locator(`${tableSelector} tbody .animate-pulse`)
+    ).toHaveCount(0, { timeout: 30_000 }).then(() => true).catch(() => false);
+    if (dataReady) break;
+    if (attempt === 3) {
+      const state = await page.evaluate(() => ({
+        url: location.href,
+        readyState: document.readyState,
+        jquery: typeof (window as any).jQuery,
+        dataTable: typeof (window as any).jQuery?.fn?.DataTable,
+        openFilterModal: typeof (window as any).openFilterModal,
+        applyFilter: typeof (window as any).applyFilter,
+        loadingCells: document.querySelectorAll('#riskTable tbody .animate-pulse').length
+      }));
+      throw new Error(`PowerRace table did not finish loading: ${JSON.stringify(state)}`);
+    }
+    await safeGoto(page, tableUrl);
+    await expect(page.locator(tableSelector)).toBeVisible({ timeout: 30_000 });
+  }
   await page.getByRole('button', { name: /Filter/i }).first().click();
   const modal = page.locator('#filterModal');
   await expect(modal).toBeVisible({ timeout: 30_000 });

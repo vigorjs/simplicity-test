@@ -1,63 +1,55 @@
-import { test } from '@playwright/test';
+import { assertForm41HistoryModal } from './form41-history';
+import { expect } from '@playwright/test';
+import { test } from './fixtures';
 import {
   assignForm41Staff,
   createForm41StaffQueue,
+  getForm41BranchSpecs,
   openForm41Task,
-  reviewFirstForm41Item,
+  reviewForm41Item,
   submitAssignedForm41
 } from './form41-helpers';
-import {
-  assertPmsNotification,
-  assertProposalVisibleInPmsList,
-  loginPms,
-  openPmsNotification,
-  pmsForm41ReviewRequiredTitlePattern
-} from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'PMS workflow tests mutate data and run once.');
 test.describe.configure({ mode: 'serial' });
-test.setTimeout(600_000);
+test.beforeEach(async () => {
+  test.setTimeout(600_000);
+});
 
-test('Implementation Others flows through Applicant Dept Leader and Applicant notifications', async ({ page }) => {
+test('Implementation Others follows the configured leader and staff revision workflow', async ({ page }) => {
   const proposal = await createForm41StaffQueue(page, 'Implementation');
+  const branches = getForm41BranchSpecs('Implementation');
+  const engBranch = branches.find(branch => branch.category === 'ENG')!;
 
   await openForm41Task(page, 'eng_staff', proposal, 'work_form41');
-  await submitAssignedForm41(page);
+  const item = page.locator('.review-card[data-label*="associated project"]');
+  await expect(item).toHaveCount(1);
+  const department = await item.getAttribute('data-department');
+  expect(['ENG', 'APPLICANT', 'OTHERS'], 'Configured Others department must have test actors').toContain(department);
+  const branch = branches.find(candidate => candidate.category === department)!;
+  const itemId = Number(await item.locator('.field-history-btn').getAttribute('data-entry-id'));
+  expect(itemId).toBeGreaterThan(0);
+  await submitAssignedForm41(page, engBranch);
 
-  await loginPms(page, 'applicant_dept_lead');
-  await assertProposalVisibleInPmsList(page, proposal.title);
-  const leaderAssignment = await assertPmsNotification(page, {
-    proposalId: proposal.id,
-    action: 'work_form41',
-    titleIncludes: pmsForm41ReviewRequiredTitlePattern
-  }, 60_000);
-  await openPmsNotification(page, leaderAssignment);
-  await assignForm41Staff(page, 'others', /Applicant/i);
+  if (department !== 'ENG') {
+    await openForm41Task(page, branch.leader, proposal, 'assignment_staff');
+    await assignForm41Staff(page, 'applicant', /^Applicant$/i, department === 'OTHERS');
+    await openForm41Task(page, branch.staff, proposal, 'work_form41');
+    await expect(page.locator(`#entry-${itemId}`)).toBeAttached();
+    await submitAssignedForm41(page, department === 'OTHERS'
+      ? { ...branch, additionalCategories: ['APPLICANT'] }
+      : branch);
+  }
 
-  await openForm41Task(page, 'applicant', proposal, 'work_form41');
-  await submitAssignedForm41(page);
-
-  await loginPms(page, 'applicant_dept_lead');
-  await assertProposalVisibleInPmsList(page, proposal.title);
-  const reviewNotification = await assertPmsNotification(page, {
-    proposalId: proposal.id,
-    action: 'work_form41',
-    titleIncludes: pmsForm41ReviewRequiredTitlePattern,
-    messageIncludes: /^Applicant submitted/i
-  }, 60_000);
-  await openPmsNotification(page, reviewNotification);
-  const revisedItemId = await reviewFirstForm41Item(
-    page,
-    'revision',
-    'E2E Applicant Department Leader requests implementation correction'
-  );
-
-  await loginPms(page, 'applicant');
-  await assertProposalVisibleInPmsList(page, proposal.title);
-  const revisionNotification = await assertPmsNotification(page, {
-    proposalId: proposal.id,
-    proposal41Id: revisedItemId,
-    action: 'revision_form41'
-  }, 60_000);
-  await openPmsNotification(page, revisionNotification);
+  await openForm41Task(page, branch.leader, proposal, 'approval_form41');
+  const revisionComment = `E2E ${branch.label} leader requests implementation correction`;
+  await reviewForm41Item(page, itemId, 'revision', revisionComment);
+  await openForm41Task(page, branch.staff, proposal, 'revision_form41', { proposal41Id: itemId });
+  const feedback = 'E2E correction for configured Others item';
+  await submitAssignedForm41(page, branch, { isRevision: true, feedbackByItem: { [itemId]: feedback } });
+  await openForm41Task(page, branch.leader, proposal, 'approval_form41');
+  const history = await assertForm41HistoryModal(page, page.locator(`#entry-${itemId}`));
+  expect(history.some(event => event.comment === revisionComment)).toBe(true);
+  expect(history.some(event => event.comment === feedback)).toBe(true);
+  await reviewForm41Item(page, itemId, 'approved');
 });

@@ -1,4 +1,4 @@
-import { test } from '@playwright/test';
+import { test } from './fixtures';
 import { assertProposalVisibleInPmsList, createBudgetaryProposal, loginPms } from './helpers';
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'Form40 creation mutates PMS data and should run once.');

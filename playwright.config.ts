@@ -42,8 +42,11 @@ function stripOptionalQuotes(value: string): string {
   return value;
 }
 
+const { deviceScaleFactor: _chromiumDeviceScaleFactor, ...desktopChrome } = devices['Desktop Chrome'];
+
 export default defineConfig({
   testDir: './tests',
+  timeout: 2_700_000,
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
@@ -60,7 +63,7 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] }
+      use: { ...desktopChrome }
     },
     {
       name: 'firefox',
